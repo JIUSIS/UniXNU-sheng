@@ -47,7 +47,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/t9-overlay/build_t9_dict.py" \
             /tmp/rime-dict \
             src-sheng-ui/tools/tablet-ui/Resources/t9_dict.txt \
-            45000
+            180000
 
       - name: Build ShengTabletUI.app (16K page pure ad-hoc signed, matching CFBundleIdentifier)
         env:

@@ -84,7 +84,7 @@ index 05f953e..2ddbd84 100644
      @objc private func useFloatingMode() { kbd.presentationMode = .floating }
  
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift b/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift
-index dc04a47..5c221e6 100644
+index dc04a47..bf42108 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift
 +++ b/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift
 @@ -218,6 +218,7 @@ enum OPDTopBarAction: Equatable {
@@ -105,21 +105,42 @@ index dc04a47..5c221e6 100644
      ) -> [OPDTopBarItem] {
          switch context {
          case .password:
-@@ -318,6 +320,14 @@ enum OPDKeyboardLayoutBuilder {
+@@ -317,16 +319,25 @@ enum OPDKeyboardLayoutBuilder {
+             return items
  
          case .normal, .messaging, .search:
-             var items: [OPDTopBarItem] = [
-+                OPDTopBarItem(
+-            var items: [OPDTopBarItem] = [
+-                OPDTopBarItem(
+-                    id: "tb_undo",
+-                    label: (highlightUndo && !compact) ? "撤销" : "",
+-                    symbol: "arrow.uturn.backward",
+-                    action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z),
+-                    isEmphasized: highlightUndo,
+-                    minWidth: highlightUndo ? (compact ? 44 : 66) : 44
+-                ),
+-            ]
++            var items: [OPDTopBarItem] = []
++            if !isT9Mode {
++                items.append(OPDTopBarItem(
 +                    id: "tb_t9",
-+                    label: isT9Mode ? "26键" : "9键",
-+                    symbol: isT9Mode ? "keyboard" : "square.grid.3x3",
++                    label: "9键",
++                    symbol: "square.grid.3x3",
 +                    action: .toggleT9,
-+                    isEmphasized: isT9Mode,
-+                    minWidth: compact ? 58 : 66
-+                ),
-                 OPDTopBarItem(
-                     id: "tb_undo",
-                     label: (highlightUndo && !compact) ? "撤销" : "",
++                    isEmphasized: false,
++                    minWidth: compact ? 54 : 62
++                ))
++            }
++            items.append(OPDTopBarItem(
++                id: "tb_undo",
++                label: (highlightUndo && !compact) ? "撤销" : "",
++                symbol: "arrow.uturn.backward",
++                action: .combo(mods: OPDHidMod.cmd, usage: OPDHidKey.z),
++                isEmphasized: highlightUndo,
++                minWidth: highlightUndo ? (compact ? 44 : 66) : 44
++            ))
+             if !compact {
+                 items.append(OPDTopBarItem(
+                     id: "tb_redo",
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 index 752b76b..a998557 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift

@@ -72,7 +72,7 @@ def parse_rime_dict(path: pathlib.Path):
 def main():
     base_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(r'E:\sheng-macos-dualboot\t9-build')
     out_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else base_dir / 't9_dict.txt'
-    max_words = int(sys.argv[3]) if len(sys.argv) > 3 else 45000
+    max_words = int(sys.argv[3]) if len(sys.argv) > 3 else 240000
 
     p8105 = base_dir / '8105.dict.yaml'
     pbase = base_dir / 'base.dict.yaml'
@@ -128,6 +128,10 @@ def main():
         ("shu'ru'fa", "输入法", 90000),
         ("xuan'fu", "悬浮", 80000),
         ("shuang'xi'tong", "双系统", 80000),
+        ("jiu'si", "九思", 60000),
+        ("wo'cao", "卧槽", 80000),
+        ("wo'cao", "我草", 45000),
+        ("wo'cao", "我操", 35000),
     ]
     phrase_dict = {k: v for k, v in top_phrases}
     for py, word, freq in extras:
@@ -170,8 +174,12 @@ def main():
         ("842674", "天气"),
         ("94664486", "中国"),
         ("94664936", "中文"),
-        ("943663", "什么"),
+        ("743663", "什么"),
         ("93663226", "怎么办"),
+        ("96226", "卧槽"),
+        ("96226", "我草"),
+        ("96226", "我操"),
+        ("54874", "九思"),
         ("942664", "小米"),
         ("5426726", "键盘"),
         ("934946", "微信"),
