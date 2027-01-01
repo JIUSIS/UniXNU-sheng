@@ -1,0 +1,74 @@
+name: build ShengTabletUI with Chinese T9 9-key keyboard
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-t9:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout overlay files
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Fetch ShengTabletUI upstream and apply T9 9-key overlay
+        run: |
+          git clone --depth 1 --branch feat/rotation-vkbd-upstream https://github.com/s89287021/UniXNU-sheng.git src-sheng-ui
+          git -C src-sheng-ui apply "$GITHUB_WORKSPACE/t9-overlay/t9.patch"
+          cp "$GITHUB_WORKSPACE/t9-overlay/OPDT9PinyinEngine.swift" src-sheng-ui/tools/tablet-ui/Keyboard/
+          cp "$GITHUB_WORKSPACE/t9-overlay/OPDT9KeyboardView.swift" src-sheng-ui/tools/tablet-ui/Keyboard/
+          mkdir -p src-sheng-ui/tools/tablet-ui/Resources
+
+      - name: Build compact Chinese T9 dictionary from rime-ice
+        run: |
+          mkdir -p /tmp/rime-dict
+          curl -fsSL https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml -o /tmp/rime-dict/8105.dict.yaml
+          curl -fsSL https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml -o /tmp/rime-dict/base.dict.yaml
+          python3 "$GITHUB_WORKSPACE/t9-overlay/build_t9_dict.py" \
+            /tmp/rime-dict \
+            src-sheng-ui/tools/tablet-ui/Resources/t9_dict.txt \
+            45000
+
+      - name: Build ShengTabletUI.app (16K page pure ad-hoc signed, matching CFBundleIdentifier)
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+        run: |
+          mkdir -p out-bundle
+          python3 src-sheng-ui/scripts/build-tablet-ui.py out-bundle/sheng-tablet-ui
+          codesign -dvvv out-bundle/sheng-tablet-ui/ShengTabletUI.app 2>&1 | head -n 20
+          ls -lh out-bundle/sheng-tablet-ui/ShengTabletUI.app/Contents/Resources/
+
+      - name: Package and upload Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          tar -czf dist/sheng-tablet-ui-t9.tar.gz -C out-bundle/sheng-tablet-ui .
+          (cd dist && shasum -a 256 sheng-tablet-ui-t9.tar.gz > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+          tag="sheng-tablet-ui-t9-${GITHUB_RUN_ID}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "ShengTabletUI with Chinese T9 9-key keyboard (run ${GITHUB_RUN_NUMBER})" \
+            --notes "ShengTabletUI with built-in Chinese T9 9-key pinyin keyboard + rime-ice compact dict (16K page signed)" \
+            dist/*
