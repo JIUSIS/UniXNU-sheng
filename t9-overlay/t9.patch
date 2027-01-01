@@ -142,7 +142,7 @@ index dc04a47..bf42108 100644
                  items.append(OPDTopBarItem(
                      id: "tb_redo",
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
-index 752b76b..a998557 100644
+index 752b76b..13a5542 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 +++ b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 @@ -599,13 +599,18 @@ private struct OPDComboDeckPopoverView: View {
@@ -474,7 +474,7 @@ index 752b76b..a998557 100644
          imeIPC?.send(.commitRaw)
          setCandidateGridExpanded(false)
      }
-@@ -2262,9 +2364,92 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2262,9 +2364,95 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidRequestMoreCandidates() {
@@ -514,6 +514,7 @@ index 752b76b..a998557 100644
 +                setCandidateGridExpanded(false)
 +            }
 +        } else {
++            t9Engine.breakPhraseContext()
 +            keyView.sendComboTap(mods: 0, usage: OPDHidKey.space)
 +        }
 +    }
@@ -527,6 +528,7 @@ index 752b76b..a998557 100644
 +                setCandidateGridExpanded(false)
 +            }
 +        } else {
++            t9Engine.breakPhraseContext()
 +            keyView.sendComboTap(mods: 0, usage: OPDHidKey.enter)
 +        }
 +    }
@@ -541,6 +543,7 @@ index 752b76b..a998557 100644
 +                keyboardViewDidTypeUnicodeText(first)
 +            }
 +        }
++        t9Engine.breakPhraseContext()
 +        keyboardViewDidTypeUnicodeText(text)
 +    }
 +

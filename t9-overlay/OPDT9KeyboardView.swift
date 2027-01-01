@@ -392,7 +392,7 @@ final class OPDT9KeyboardView: NSView {
                 for (i, opt) in syllables.enumerated() {
                     let r = NSRect(x: 0, y: CGFloat(i) * itemH, width: leftRailRect.width, height: itemH)
                     leftItems.append(LeftRailItem(
-                        label: opt.syllable,
+                        label: opt.displayLabel,
                         isHighlighted: opt.isLocked,
                         syllable: opt,
                         literalText: nil,
