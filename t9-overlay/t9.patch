@@ -30,8 +30,139 @@ index e6bdcc1..868d053 100755
  sign(bin_dir / 'sheng-rotate', 'org.unixnu.sheng.tabletui.rotate')
  sign(bin_dir / 'sheng-hid-probe', 'org.unixnu.sheng.tabletui.hidprobe')
  
+diff --git a/tools/tablet-ui/App/OPDHidBridge.h b/tools/tablet-ui/App/OPDHidBridge.h
+index 7d4d2ae..ebb1bc8 100644
+--- a/tools/tablet-ui/App/OPDHidBridge.h
++++ b/tools/tablet-ui/App/OPDHidBridge.h
+@@ -8,6 +8,15 @@
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
++/// 仅在原生 Aqua 锁屏激活时使用的私有窗口空间控制器（基于系统 AccessibilityVisuals.framework），
++/// 让软键盘窗口与锁屏胶囊悬浮显示在原生锁屏界面之上，按键继续走内核 ShengVkbdDevice 硬件 HID。
++@interface OPDLockScreenSpaceController : NSObject
++- (nullable instancetype)initWithUUID:(NSString *)uuid;
++- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect;
++- (BOOL)opdAttachPanel:(NSWindow *)panel;
++- (void)opdDetachPanel:(NSWindow *)panel;
++@end
++
+ /// Reported on the bridge for status display; values match what OPPO Keyboard expects
+ /// (`mode == 1` means direct touch input is already flowing from NativeHidInput).
+ @interface OPDTouchBridge : NSObject
+diff --git a/tools/tablet-ui/App/OPDTouchBridge.mm b/tools/tablet-ui/App/OPDTouchBridge.mm
+index 7a3a77f..0cb7c1c 100644
+--- a/tools/tablet-ui/App/OPDTouchBridge.mm
++++ b/tools/tablet-ui/App/OPDTouchBridge.mm
+@@ -22,8 +22,106 @@
+ #import <IOKit/hidsystem/IOHIDUserDevice.h>
+ #import <dlfcn.h>
+ #import <mach/mach_time.h>
++#import <objc/message.h>
+ #import <os/log.h>
+ 
++@interface OPDLockScreenSpaceController ()
++@property (nonatomic, strong) id space;
++@end
++
++@implementation OPDLockScreenSpaceController
++
++- (nullable instancetype)initWithUUID:(NSString *)uuid {
++    self = [super init];
++    if (!self) return nil;
++
++    void *framework = dlopen(
++        "/System/Library/PrivateFrameworks/AccessibilitySupport.framework/Versions/A/Frameworks/AccessibilityVisuals.framework/AccessibilityVisuals",
++        RTLD_LAZY);
++    if (!framework) return nil;
++
++    Class mutableSpaceClass = NSClassFromString(@"AXVMutableWindowSpace");
++    SEL spaceWithUUID = sel_registerName("spaceWithUUID:");
++    if (!mutableSpaceClass || ![mutableSpaceClass respondsToSelector:spaceWithUUID]) return nil;
++    id space = ((id (*)(id, SEL, id))objc_msgSend)(mutableSpaceClass, spaceWithUUID, uuid);
++    if (!space) return nil;
++
++    SEL setLevel = sel_registerName("setLevel:");
++    SEL setAutoRise = sel_registerName("setAutomaticallyRiseToVoiceOverLevelInLockScreen:");
++    SEL show = sel_registerName("show");
++    if (![space respondsToSelector:setLevel] ||
++        ![space respondsToSelector:setAutoRise] ||
++        ![space respondsToSelector:show]) return nil;
++    @try {
++        ((void (*)(id, SEL, unsigned long long))objc_msgSend)(space, setLevel, 6ULL);
++        ((void (*)(id, SEL, BOOL))objc_msgSend)(space, setAutoRise, YES);
++        ((void (*)(id, SEL))objc_msgSend)(space, show);
++    } @catch (NSException *exception) {
++        printf("[kbd-lock-space] space setup failed: %s\n",
++               exception.reason.UTF8String ?: "unknown");
++        fflush(stdout);
++        return nil;
++    }
++    self.space = space;
++    return self;
++}
++
++- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect {
++    Class windowClass = NSClassFromString(@"AXVWindow");
++    if (!windowClass || ![windowClass isSubclassOfClass:[NSWindow class]]) return nil;
++    NSWindow *window = (NSWindow *)[[windowClass alloc]
++        initWithContentRect:rect
++                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
++                    backing:NSBackingStoreBuffered
++                      defer:NO];
++    window.canBecomeVisibleWithoutLogin = YES;
++    window.hidesOnDeactivate = NO;
++    return window;
++}
++
++- (BOOL)opdAttachPanel:(NSWindow *)window {
++    if (!self.space || !window) return NO;
++    SEL addWindow = sel_registerName("addWindow:");
++    SEL show = sel_registerName("show");
++    SEL removeWindow = sel_registerName("removeWindow:");
++    if (![self.space respondsToSelector:addWindow] || ![window respondsToSelector:show]) return NO;
++    @try {
++        ((void (*)(id, SEL, id))objc_msgSend)(self.space, addWindow, window);
++        ((void (*)(id, SEL))objc_msgSend)(window, show);
++        return YES;
++    } @catch (NSException *exception) {
++        @try {
++            if ([self.space respondsToSelector:removeWindow]) {
++                ((void (*)(id, SEL, id))objc_msgSend)(self.space, removeWindow, window);
++            }
++        } @catch (NSException *ignored) {}
++        printf("[kbd-lock-space] addWindow failed: %s\n",
++               exception.reason.UTF8String ?: "unknown");
++        fflush(stdout);
++        return NO;
++    }
++}
++
++- (void)opdDetachPanel:(NSWindow *)window {
++    if (!self.space || !window) return;
++    @try {
++        SEL removeWindow = sel_registerName("removeWindow:");
++        if ([self.space respondsToSelector:removeWindow]) {
++            ((void (*)(id, SEL, id))objc_msgSend)(self.space, removeWindow, window);
++        }
++        SEL hide = sel_registerName("hide");
++        if ([window respondsToSelector:hide]) {
++            ((void (*)(id, SEL))objc_msgSend)(window, hide);
++        }
++    } @catch (NSException *exception) {
++        printf("[kbd-lock-space] removeWindow failed: %s\n",
++               exception.reason.UTF8String ?: "unknown");
++        fflush(stdout);
++    }
++}
++
++@end
++
+ static const uint16_t kShengVKVendorID  = 0x0627; // 1575
+ static const uint16_t kShengVKProductID = 0x0001; // 1 -> keyboardtype key "1-1575-0"
+ 
 diff --git a/tools/tablet-ui/App/main.swift b/tools/tablet-ui/App/main.swift
-index 05f953e..9337be8 100644
+index 05f953e..625f979 100644
 --- a/tools/tablet-ui/App/main.swift
 +++ b/tools/tablet-ui/App/main.swift
 @@ -30,6 +30,8 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -59,7 +190,43 @@ index 05f953e..9337be8 100644
                  self?.showKeyboardInLoginWindow()
              }
              print("[ShengTabletUI] LoginWindow session: auto-showing soft keyboard pid=\(getpid()) euid=\(geteuid()) backend=\(bridge.activeBackendDescription)")
-@@ -165,7 +170,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -90,6 +95,24 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive),
+                                                name: NSApplication.didBecomeActiveNotification, object: nil)
+ 
++        // 监听系统原生锁屏 / 解锁 / 唤醒通知（必须用 .deliverImmediately，避免 distnoted 延迟投递到解锁后）
++        let dnc = DistributedNotificationCenter.default()
++        dnc.addObserver(self, selector: #selector(handleNativeScreenLocked(_:)),
++                        name: Notification.Name("com.apple.screenIsLocked"), object: nil,
++                        suspensionBehavior: .deliverImmediately)
++        dnc.addObserver(self, selector: #selector(handleNativeScreenUnlocked(_:)),
++                        name: Notification.Name("com.apple.screenIsUnlocked"), object: nil,
++                        suspensionBehavior: .deliverImmediately)
++        dnc.addObserver(self, selector: #selector(handleNativeScreenUnlocked(_:)),
++                        name: Notification.Name("com.apple.shieldWindowLowered"), object: nil,
++                        suspensionBehavior: .deliverImmediately)
++        NSWorkspace.shared.notificationCenter.addObserver(
++            self, selector: #selector(handleWorkspaceWakeOrActive(_:)),
++            name: NSWorkspace.screensDidWakeNotification, object: nil)
++        NSWorkspace.shared.notificationCenter.addObserver(
++            self, selector: #selector(handleWorkspaceWakeOrActive(_:)),
++            name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
++
+         setupStatusItem()
+         autoRotMonitor.start(rotCtrl: rotCtrl)
+         registerToggleHotKey()
+@@ -99,7 +122,10 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+     }
+ 
+     func applicationWillTerminate(_ notification: Notification) {
++        DistributedNotificationCenter.default().removeObserver(self)
++        NSWorkspace.shared.notificationCenter.removeObserver(self)
+         if let ref = hotKeyRef { UnregisterEventHotKey(ref) }
++        kbd?.leaveNativeLockScreen()
+         bridge?.stop()
+     }
+ 
+@@ -165,7 +191,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          menu.addItem(backendMenuItem)
  
          if bridge.usingCGEventBackend && !bridge.accessibilityTrusted {
@@ -68,7 +235,7 @@ index 05f953e..9337be8 100644
              tcc.target = self
              menu.addItem(tcc)
          }
-@@ -188,6 +193,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -188,6 +214,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          capsule.state = kbd.showEdgeCapsule ? .on : .off
          menu.addItem(capsule)
  
@@ -85,7 +252,16 @@ index 05f953e..9337be8 100644
          let dock = NSMenuItem(title: "键盘布局：底部 Dock", action: #selector(useDockMode), keyEquivalent: "")
          dock.target = self
          dock.state = (kbd.presentationMode == .docked) ? .on : .off
-@@ -278,7 +293,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -211,7 +247,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+         loginWindow.target = self
+         menu.addItem(loginWindow)
+ 
+-        let nativeLock = NSMenuItem(title: "原生锁屏（Ctrl+Cmd+Q，原生界面无第三方键盘）", action: #selector(lockNativeScreen), keyEquivalent: "")
++        let nativeLock = NSMenuItem(title: "锁定屏幕（Ctrl+Cmd+Q，自动弹出软键盘）", action: #selector(lockNativeScreen), keyEquivalent: "")
+         nativeLock.target = self
+         menu.addItem(nativeLock)
+ 
+@@ -278,7 +314,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
      }
  
      @objc private func openAccessibilitySettings() {
@@ -94,10 +270,43 @@ index 05f953e..9337be8 100644
              NSWorkspace.shared.open(url)
          }
      }
-@@ -293,8 +308,17 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -291,10 +327,50 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+ 
+     @objc private func appDidBecomeActive() {
          bridge.refreshNow()
++        kbd.leaveNativeLockScreenIfUnlocked()
++    }
++
++    @objc private func handleNativeScreenLocked(_ note: Notification) {
++        bridge.refreshNow()
++        _ = kbd.enterNativeLockScreen(autoShow: true)
++        // 延迟再确认一次，确保晚于 LWShieldWindowController 建立锁屏空间后仍稳妥置顶
++        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
++            guard let self, self.isNativeScreenCurrentlyLocked() else { return }
++            _ = self.kbd.enterNativeLockScreen(autoShow: true)
++        }
      }
  
++    @objc private func handleNativeScreenUnlocked(_ note: Notification) {
++        kbd.leaveNativeLockScreen()
++    }
++
++    @objc private func handleWorkspaceWakeOrActive(_ note: Notification) {
++        if isNativeScreenCurrentlyLocked() {
++            bridge.refreshNow()
++            _ = kbd.enterNativeLockScreen(autoShow: true)
++        } else {
++            kbd.leaveNativeLockScreenIfUnlocked()
++        }
++    }
++
++    private func isNativeScreenCurrentlyLocked() -> Bool {
++        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
++        let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? true
++        let locked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
++        return onConsole && locked
++    }
++
 +    private var didInitLoginWindowLayout = false
 +
      private func showKeyboardInLoginWindow() {
@@ -112,7 +321,7 @@ index 05f953e..9337be8 100644
          kbd.showEdgeCapsule = true
          kbd.show(animated: false)
          print("[ShengTabletUI] LoginWindow show(animated:false) -> visible=\(kbd.isVisible) status=\(bridge.lastStatusMessage ?? "-")")
-@@ -305,6 +329,14 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -305,6 +381,14 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          kbd.showEdgeCapsule.toggle()
      }
  
@@ -127,13 +336,14 @@ index 05f953e..9337be8 100644
      @objc private func useDockMode() { kbd.presentationMode = .docked }
      @objc private func useFloatingMode() { kbd.presentationMode = .floating }
  
-@@ -339,8 +371,9 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -339,8 +423,10 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
  
      @objc private func switchToLoginWindow() {
          // Same loginwindow session switch OPPO uses (Path 2B), without touching authdb or OPDUnlock.
 -        // Launches the LaunchAgent in LoginWindow session (LimitLoadToSessionType includes LoginWindow)
 -        // where the soft keyboard can be summoned via its edge capsule to type into Apple's native password field.
-+        // 切换至 LoginWindow (uid 0) 前先同步停止键盘音频引擎，防止 audioaccessoryd 退出时卡死
++        // 切换至 LoginWindow (uid 0) 前先退出原生锁屏 Space 并同步停止键盘音频引擎，防止卡死
++        kbd.leaveNativeLockScreen()
 +        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.35)
 +        bridge.clearAllKeys()
          typealias SACVoidFn = @convention(c) () -> Void
@@ -219,7 +429,7 @@ index dc04a47..bf42108 100644
                  items.append(OPDTopBarItem(
                      id: "tb_redo",
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
-index 752b76b..9f19c26 100644
+index 752b76b..e964983 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 +++ b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 @@ -599,13 +599,18 @@ private struct OPDComboDeckPopoverView: View {
@@ -262,7 +472,19 @@ index 752b76b..9f19c26 100644
      private static let prefKeyLandscape   = "KbdLandscapeLayoutStyle"
      private static let prefKeyCapsule     = "KbdShowEdgeCapsule"
      private static let prefKeyAutoPopup   = "KbdAutoPopupEnabled"
-@@ -1001,6 +1009,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -994,22 +1002,56 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     private static let prefKeyLongPress   = "TouchPrecisionLongPressRightClick"
+ 
+     @Published private(set) var isVisible: Bool = false
++    /// 锁屏态临时切换布局/九键/音效时禁止覆盖桌面用户的 UserDefaults 偏好
++    private var suppressModePersistence: Bool = false
+     @Published var presentationMode: OPDKeyboardPresentationMode = .docked {
+         didSet {
+             dismissPopover()
+-            UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
++            if !suppressModePersistence {
++                UserDefaults.standard.set(presentationMode.rawValue, forKey: Self.prefKeyFloat)
++            }
              let floating = (presentationMode == .floating)
              keyView.isCompactFloating = floating
              keyView.isSplitLayout = (presentationMode == .split)
@@ -270,13 +492,18 @@ index 752b76b..9f19c26 100644
              topBarView.isFloating = floating
              candidateGridView.isFloating = floating
              updateBackdrop()
-@@ -1010,6 +1019,33 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+             if isVisible {
+-                relayoutPanel(animated: true)
++                relayoutPanel(animated: !nativeLockSpaceActive)
+                 sendIMEKeyboardState()
              }
          }
      }
 +    @Published var isT9Mode: Bool = true {
 +        didSet {
-+            UserDefaults.standard.set(isT9Mode, forKey: Self.prefKeyT9Mode)
++            if !suppressModePersistence {
++                UserDefaults.standard.set(isT9Mode, forKey: Self.prefKeyT9Mode)
++            }
 +            dismissPopover()
 +            t9Engine.clear()
 +            t9View.cancelActiveTimers()
@@ -288,7 +515,7 @@ index 752b76b..9f19c26 100644
 +            updateActiveKeyViewVisibility()
 +            updateBackdrop()
 +            if isVisible {
-+                relayoutPanel(animated: true)
++                relayoutPanel(animated: !nativeLockSpaceActive)
 +            }
 +        }
 +    }
@@ -304,7 +531,33 @@ index 752b76b..9f19c26 100644
      @Published var landscapeLayoutStyle: OPDLandscapeLayoutStyle = .comfort {
          didSet {
              UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
-@@ -1096,6 +1132,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1046,7 +1088,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     }
+     @Published var keySoundEnabled: Bool = true {
+         didSet {
+-            UserDefaults.standard.set(keySoundEnabled, forKey: Self.prefKeySound)
++            if !suppressModePersistence {
++                UserDefaults.standard.set(keySoundEnabled, forKey: Self.prefKeySound)
++            }
+             keyView.keySoundEnabled = keySoundEnabled
+         }
+     }
+@@ -1091,11 +1135,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     var onManualDismiss: (() -> Void)?
+     var onVisibilityChanged: ((Bool) -> Void)?
+ 
+-    private let panel: OPDNonActivatingPanel
++    private let normalPanel: OPDNonActivatingPanel
++    private var panel: NSWindow
++    private var lockSpace: OPDLockScreenSpaceController?
++    private var nativeLockWindow: NSWindow?
++    private var lockToggleWindow: NSWindow?
++    private var lockToggleHost: NSHostingView<OPDEdgeCapsuleView>?
++    private var nativeLockSpaceActive: Bool = false
++    private var lockKeyboardAttached: Bool = false
++    private var savedDesktopBeforeLock: (mode: OPDKeyboardPresentationMode, t9: Bool, sound: Bool, origin: NSPoint?)?
++    var isInNativeLockScreen: Bool { nativeLockSpaceActive }
+     private let containerView: NSView
      private let backdropView: OPDKeyboardBackdropView
      private let topBarView: OPDTopBarView
      private let keyView: OPDMultiTouchKeyView
@@ -313,7 +566,7 @@ index 752b76b..9f19c26 100644
      private let candidateGridView: OPDCandidateGridView
      private let calloutPanel: OPDNonActivatingPanel
      private let calloutOverlay: OPDKeyCalloutOverlayView
-@@ -1133,6 +1171,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1133,6 +1188,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      /// Clears active Rime composition & candidate bar when the user taps outside the keyboard
      /// panel (e.g. blank area inside TextEdit) without changing the focused AXTextArea.
      func clearCompositionOnExternalTap() {
@@ -325,7 +578,36 @@ index 752b76b..9f19c26 100644
          guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
          imeIPC?.send(.clearComposition)
          handleCandidateSnapshot(.empty)
-@@ -1169,6 +1212,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1150,25 +1210,27 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+ 
+         let baseLevel = Self.keyboardBaseLevel
+         let initRect = NSRect(x: 0, y: 0, width: 656, height: 300)
+-        panel = OPDNonActivatingPanel(
++        normalPanel = OPDNonActivatingPanel(
+             contentRect: initRect,
+             styleMask: [.borderless, .nonactivatingPanel],
+             backing: .buffered,
+             defer: false
+         )
+-        panel.isOpaque = false
+-        panel.backgroundColor = .clear
+-        panel.hasShadow = false
+-        panel.isFloatingPanel = true
+-        panel.hidesOnDeactivate = false
+-        panel.canBecomeVisibleWithoutLogin = true
+-        panel.level = baseLevel
+-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
++        normalPanel.isOpaque = false
++        normalPanel.backgroundColor = .clear
++        normalPanel.hasShadow = false
++        normalPanel.isFloatingPanel = true
++        normalPanel.hidesOnDeactivate = false
++        normalPanel.canBecomeVisibleWithoutLogin = true
++        normalPanel.level = baseLevel
++        normalPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
++        panel = normalPanel
+ 
+         backdropView = OPDKeyboardBackdropView(frame: initRect)
  
          topBarView = OPDTopBarView(frame: .zero)
          keyView = OPDMultiTouchKeyView(frame: initRect)
@@ -333,7 +615,7 @@ index 752b76b..9f19c26 100644
          candidateGridView = OPDCandidateGridView(frame: .zero)
          candidateGridView.isHidden = true
  
-@@ -1181,6 +1225,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1181,6 +1243,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          container.addSubview(backdropView)
          container.addSubview(topBarView)
          container.addSubview(keyView)
@@ -341,7 +623,7 @@ index 752b76b..9f19c26 100644
          container.addSubview(candidateGridView)
          panel.contentView = container
  
-@@ -1214,14 +1259,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1214,14 +1277,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          keyView.keySoundEnabled = keySoundEnabled
          keyView.quickPathEnabled = quickPathEnabled
          keyView.enableDynamicHitBias = dynamicHitBiasEnabled
@@ -366,7 +648,7 @@ index 752b76b..9f19c26 100644
      private func topBarHeight(floating: Bool) -> CGFloat {
          floating ? 38.0 : 44.0
      }
-@@ -1237,6 +1292,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1237,6 +1310,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          backdropView.frame = NSRect(origin: .zero, size: size)
          topBarView.frame = NSRect(x: inset, y: inset + kvH, width: innerW, height: tbH)
          keyView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
@@ -374,7 +656,7 @@ index 752b76b..9f19c26 100644
          candidateGridView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
      }
  
-@@ -1257,6 +1313,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1257,6 +1331,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func start() {
@@ -389,7 +671,23 @@ index 752b76b..9f19c26 100644
          quickType.onCandidatesUpdated = { [weak self] cands in
              guard let self else { return }
              self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
-@@ -1454,6 +1518,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1365,6 +1447,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+                     self.relayoutPanel(animated: false)
+                 }
+                 self.repositionEdgeCapsule()
++                self.repositionLockToggle()
+             }
+         })
+ 
+@@ -1429,6 +1512,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     }
+ 
+     func stop() {
++        leaveNativeLockScreen()
+         hide(animated: false, manual: false)
+         imeIPC?.send(.keyboardState(visible: false, isDocked: false))
+         imeIPC?.stop()
+@@ -1454,6 +1538,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if ud.object(forKey: Self.prefKeyFloat) != nil {
              presentationMode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyFloat)) ?? .docked
          }
@@ -407,7 +705,7 @@ index 752b76b..9f19c26 100644
          if ud.object(forKey: Self.prefKeyLandscape) != nil {
              landscapeLayoutStyle = OPDLandscapeLayoutStyle(rawValue: ud.integer(forKey: Self.prefKeyLandscape)) ?? .comfort
          }
-@@ -1484,6 +1559,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1484,6 +1579,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if ud.object(forKey: Self.prefKeyLongPress) != nil {
              precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
          }
@@ -424,7 +722,7 @@ index 752b76b..9f19c26 100644
          if let data = ud.data(forKey: Self.prefKeyCustomSlots),
             let decoded = try? JSONDecoder().decode([OPDCustomShortcut].self, from: data),
             !decoded.isEmpty {
-@@ -1499,6 +1584,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1499,6 +1604,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          case "docked":      presentationMode = .docked
          case "floating":    presentationMode = .floating
          case "split":       presentationMode = .split
@@ -434,7 +732,21 @@ index 752b76b..9f19c26 100644
          case "landscape:comfort": landscapeLayoutStyle = .comfort
          case "landscape:pro":     landscapeLayoutStyle = .pro
          case "theme:auto":  themeMode = .system
-@@ -1567,6 +1655,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1544,11 +1652,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         case "extsilence:off": silenceOnExternalKeyboard = false
+         case "debug:touch:on":
+             keyView.debugTouchLogging = true
+-            panel.debugEventLogging = true
++            normalPanel.debugEventLogging = true
+             focusMonitor?.debugLogging = true
+         case "debug:touch:off":
+             keyView.debugTouchLogging = false
+-            panel.debugEventLogging = false
++            normalPanel.debugEventLogging = false
+             focusMonitor?.debugLogging = false
+         case "ime:ping":
+             imeIPC?.send(.imePing)
+@@ -1567,6 +1675,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                  "visible": isVisible,
                  "trusted": AXIsProcessTrusted(),
                  "mode": presentationMode.rawValue,
@@ -444,7 +756,223 @@ index 752b76b..9f19c26 100644
                  "landscapeStyle": landscapeLayoutStyle.rawValue,
                  "isPortrait": keyView.isPortrait,
                  "ctx": keyView.inputContextKind.rawValue,
-@@ -1687,7 +1778,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1676,9 +1787,213 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         }
+     }
+ 
++    // MARK: - 原生 Aqua 锁屏窗口空间（AccessibilityVisuals AXVMutableWindowSpace）
++
++    /// 将当前键盘视图无损迁入原生锁屏可见的私有窗口空间，支持苹果菜单锁定屏幕 / Ctrl+Cmd+Q / 电源键锁屏直接弹键盘解锁
++    @discardableResult
++    func enterNativeLockScreen(autoShow: Bool = true) -> Bool {
++        if nativeLockSpaceActive {
++            if lockToggleWindow == nil { showLockToggle() }
++            if autoShow && !isVisible {
++                show(animated: false)
++            } else if isVisible {
++                _ = attachLockKeyboardIfNeeded()
++                panel.orderFrontRegardless()
++            }
++            return true
++        }
++        if lockSpace == nil {
++            lockSpace = OPDLockScreenSpaceController(uuid: "org.unixnu.sheng.native-lock-keyboard")
++        }
++        guard let lockSpace,
++              let lockWindow = lockSpace.makeWindow(withContentRect: panel.frame),
++              let content = normalPanel.contentView else {
++            opdKbdPerfLog("[kbd-lock-space] unavailable, keeping Aqua panel path")
++            return false
++        }
++
++        if isVisible {
++            hide(animated: false, manual: false)
++        }
++        savedDesktopBeforeLock = (mode: presentationMode, t9: isT9Mode, sound: keySoundEnabled, origin: floatingOrigin)
++
++        suppressModePersistence = true
++        keySoundEnabled = false
++        isT9Mode = false
++        t9Engine.suppressCloudForSecurity = true
++        presentationMode = .docked
++        suppressModePersistence = false
++
++        normalPanel.contentView = nil
++        lockWindow.contentView = content
++        lockWindow.isOpaque = false
++        lockWindow.backgroundColor = .clear
++        lockWindow.hasShadow = false
++        lockWindow.level = Self.keyboardBaseLevel
++        lockWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
++        lockWindow.ignoresMouseEvents = false
++        lockWindow.alphaValue = 1.0
++
++        nativeLockWindow = lockWindow
++        panel = lockWindow
++        nativeLockSpaceActive = true
++        lockKeyboardAttached = false
++        isVisible = false
++
++        let target = computeTargetFrame()
++        lockWindow.setFrame(target, display: false)
++        layoutContainerSubviews(in: target.size)
++        updateBackdrop()
++        updateEdgeCapsuleVisibility()
++        showLockToggle()
++
++        opdKbdPerfLog(String(format: "[kbd-lock-space] attached native lock space frame=(%.0f,%.0f,%.0f,%.0f) autoShow=%d",
++                             target.minX, target.minY, target.width, target.height, autoShow ? 1 : 0))
++        if autoShow {
++            show(animated: false)
++        }
++        return true
++    }
++
++    /// 退出原生锁屏时将键盘视图迁回普通桌面面板，完整恢复锁屏前的九键/布局与边缘胶囊
++    func leaveNativeLockScreen() {
++        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow else { return }
++        dismissPopover()
++        visibilityGeneration &+= 1
++        containerView.layer?.removeAllAnimations()
++        if isVisible {
++            hide(animated: false, manual: false)
++        }
++        hideLockToggle()
++        if lockKeyboardAttached {
++            lockSpace?.opdDetachPanel(lockWindow)
++            lockKeyboardAttached = false
++        }
++        let content = lockWindow.contentView
++        lockWindow.contentView = nil
++        lockWindow.orderOut(nil)
++        if let content {
++            normalPanel.contentView = content
++        }
++        panel = normalPanel
++        nativeLockWindow = nil
++        nativeLockSpaceActive = false
++        isVisible = false
++        t9Engine.suppressCloudForSecurity = false
++
++        if let saved = savedDesktopBeforeLock {
++            savedDesktopBeforeLock = nil
++            suppressModePersistence = true
++            presentationMode = saved.mode
++            isT9Mode = saved.t9
++            keySoundEnabled = saved.sound
++            floatingOrigin = saved.origin
++            suppressModePersistence = false
++        }
++        layoutContainerSubviews(in: panel.frame.size)
++        updateBackdrop()
++        updateEdgeCapsuleVisibility()
++        opdKbdPerfLog("[kbd-lock-space] detached after Aqua unlock")
++    }
++
++    func leaveNativeLockScreenIfUnlocked() {
++        guard nativeLockSpaceActive else { return }
++        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
++            let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? true
++            let locked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
++            if onConsole && !locked {
++                leaveNativeLockScreen()
++            }
++        }
++    }
++
++    private func lockToggleRect() -> NSRect {
++        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
++        let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 1524, height: 1016)
++        let sz: CGFloat = 48
++        let x = round(sf.maxX - sz - 8)
++        let y = round(max(sf.minY + 120, sf.minY + sf.height * 0.18))
++        return NSRect(x: x, y: y, width: sz, height: sz)
++    }
++
++    private func showLockToggle() {
++        guard nativeLockSpaceActive, let lockSpace else { return }
++        if let existing = lockToggleWindow {
++            existing.orderFrontRegardless()
++            updateLockToggleAppearance()
++            return
++        }
++        let rect = lockToggleRect()
++        guard let w = lockSpace.makeWindow(withContentRect: rect) else { return }
++        w.isOpaque = false
++        w.backgroundColor = .clear
++        w.hasShadow = false
++        w.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 2)
++        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
++        w.ignoresMouseEvents = false
++        w.alphaValue = 1.0
++        w.setFrame(rect, display: false)
++
++        let host = NSHostingView(rootView: OPDEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark))
++        host.sizingOptions = []
++        host.frame = NSRect(origin: .zero, size: rect.size)
++        let drag = OPDEdgeCapsuleDragView(frame: NSRect(origin: .zero, size: rect.size))
++        drag.addSubview(host)
++        drag.onTap = { [weak self] in
++            self?.toggle()
++        }
++        w.contentView = drag
++        guard lockSpace.opdAttachPanel(w) else {
++            w.orderOut(nil)
++            return
++        }
++        lockToggleHost = host
++        lockToggleWindow = w
++        w.orderFrontRegardless()
++    }
++
++    private func hideLockToggle() {
++        guard let w = lockToggleWindow else { return }
++        lockSpace?.opdDetachPanel(w)
++        w.orderOut(nil)
++        lockToggleWindow = nil
++        lockToggleHost = nil
++    }
++
++    private func repositionLockToggle() {
++        guard nativeLockSpaceActive, let w = lockToggleWindow else { return }
++        let rect = lockToggleRect()
++        if w.frame != rect { w.setFrame(rect, display: true) }
++    }
++
++    private func updateLockToggleAppearance() {
++        guard lockToggleWindow != nil else { return }
++        lockToggleHost?.rootView = OPDEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark)
++    }
++
++    @discardableResult
++    private func attachLockKeyboardIfNeeded() -> Bool {
++        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow else { return true }
++        if lockKeyboardAttached { return true }
++        guard let lockSpace, lockSpace.opdAttachPanel(lockWindow) else {
++            opdKbdPerfLog("[kbd-lock-space] opdAttachPanel failed")
++            return false
++        }
++        lockKeyboardAttached = true
++        lockWindow.level = Self.keyboardBaseLevel
++        lockWindow.ignoresMouseEvents = false
++        return true
++    }
++
++    private func detachLockKeyboard() {
++        guard nativeLockSpaceActive, let lockWindow = nativeLockWindow, lockKeyboardAttached else { return }
++        lockSpace?.opdDetachPanel(lockWindow)
++        lockKeyboardAttached = false
++    }
++
+     func toggle() {
+-        if isVisible { hide(animated: true, manual: true) }
+-        else         { show(animated: true) }
++        if isVisible { hide(animated: !nativeLockSpaceActive, manual: true) }
++        else         { show(animated: !nativeLockSpaceActive) }
+     }
+ 
+     func show(animated: Bool = true, perfContext: OPDFocusPerfContext? = nil) {
+@@ -1687,11 +2002,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          dismissPopover()
          applyEffectiveAppearance()
          // Instant CapsLock flag sync without blocking on full Carbon TIS list IPC
@@ -458,7 +986,12 @@ index 752b76b..9f19c26 100644
  
          // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
          let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-@@ -1706,7 +1802,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+-        let ctxKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : rawCtx
++        let ctxKind: OPDInputContextKind = (inputSources.isSecureEventInputEnabled || nativeLockSpaceActive) ? .password : rawCtx
+         applyContextKind(ctxKind)
+         setCandidateGridExpanded(false)
+ 
+@@ -1706,7 +2026,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
          // without moving or resizing the active application window.
          if presentationMode == .floating && !ff.isEmpty {
@@ -469,7 +1002,41 @@ index 752b76b..9f19c26 100644
              floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                  focusedFrame: ff,
                  floatingSize: floatSize,
-@@ -1834,6 +1932,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1738,11 +2060,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         }
+         layoutContainerSubviews(in: target.size)
+         panel.ignoresMouseEvents = false
++        if nativeLockSpaceActive {
++            guard attachLockKeyboardIfNeeded() else { return }
++        }
+ 
+         if !isVisible {
+             isVisible = true
+             sendIMEKeyboardState()
+             updateEdgeCapsuleAppearance()
++            updateLockToggleAppearance()
+             onVisibilityChanged?(true)
+             // Push 2D direct-touch rect to kernel immediately before animation finishes
+             syncDirectTouchRectToKernel(panelFrame: target, force: true)
+@@ -1784,7 +2110,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+             // Position & arm the fixed-frame callout overlay once per show() (zero per-tap window-move IPC)
+             calloutOverlay.hide()
+             syncCalloutPanelFrame(for: target)
+-            if !calloutPanel.isVisible {
++            if !nativeLockSpaceActive && !calloutPanel.isVisible {
+                 calloutPanel.alphaValue = 1.0
+                 calloutPanel.orderFrontRegardless()
+             }
+@@ -1794,7 +2120,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+             DispatchQueue.main.async { [weak self] in
+                 guard let self, self.visibilityGeneration == gen else { return }
+                 // Start AVAudioEngine strictly AFTER orderFrontRegardless() & off @MainActor (RC1 fix)
+-                if self.isVisible {
++                if self.isVisible && !self.nativeLockSpaceActive && geteuid() >= 500 {
+                     self.keyView.resumeAudio()
+                 }
+                 let tCommitMs = (CACurrentMediaTime() - tShowStart) * 1000.0
+@@ -1834,6 +2160,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.orderOut(nil)
          keyboardViewDidHideVariants()
          keyView.resetAllInputState(sendClear: true)
@@ -479,9 +1046,48 @@ index 752b76b..9f19c26 100644
          quickType.clear()
          setCandidateGridExpanded(false)
          imeIPC?.send(.clearComposition)
-@@ -1899,8 +2000,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1852,9 +2181,18 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         keyView.suspendAudio()
+         sendIMEKeyboardState()
+         updateEdgeCapsuleAppearance()
++        updateLockToggleAppearance()
+         onVisibilityChanged?(false)
+         if manual { onManualDismiss?() }
+ 
++        if nativeLockSpaceActive {
++            containerView.layer?.removeAllAnimations()
++            containerView.layer?.transform = CATransform3DIdentity
++            detachLockKeyboard()
++            panel.orderOut(nil)
++            return
++        }
++
+         if animated {
+             let slide = CABasicAnimation(keyPath: "transform")
+             slide.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+@@ -1898,9 +2236,28 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
          let vf = scr?.visibleFrame ?? sf
  
++        // 原生锁屏态：水平居中悬停在锁屏密码框正上方、时钟正下方，确保密码输入框 100% 露出不被遮挡
++        if nativeLockSpaceActive {
++            let fieldClearance = round(max(110.0, sf.height * 0.145))
++            if isT9Mode {
++                let w = min(sf.width - 32, 460)
++                let h: CGFloat = 316
++                let x = round(sf.midX - w * 0.5)
++                let y = round(min(sf.maxY - h - 24, sf.minY + fieldClearance))
++                return NSRect(x: x, y: y, width: round(w), height: round(h))
++            } else {
++                let isPortrait = sf.height >= sf.width
++                let w = min(sf.width - 32, isPortrait ? 680 : 780)
++                let h = min(280, max(236, round(sf.height * 0.28)))
++                let x = round(sf.midX - w * 0.5)
++                let y = round(min(sf.maxY - h - 24, sf.minY + fieldClearance))
++                return NSRect(x: x, y: y, width: round(w), height: round(h))
++            }
++        }
++
          if presentationMode == .floating {
 -            let w: CGFloat = min(352, vf.width - 16)
 -            let h: CGFloat = 258 // includes 38 pt top bar + 22 pt grabber capsule
@@ -490,7 +1096,7 @@ index 752b76b..9f19c26 100644
              var origin = floatingOrigin ?? NSPoint(
                  x: vf.maxX - w - 16,
                  y: vf.minY + 18
-@@ -1909,6 +2010,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1909,6 +2266,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              origin.y = min(max(origin.y, sf.minY + 6), vf.maxY - h - 6)
              floatingOrigin = origin
              return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
@@ -507,7 +1113,7 @@ index 752b76b..9f19c26 100644
          } else if presentationMode == .split {
              // Split Thumb Keyboard (iPadOS style): full-width frame with 22% transparent trackpad center gap
              let marginX: CGFloat = 6
-@@ -1969,7 +2080,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1969,7 +2336,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let scr = opdBuiltinNSScreen(displayID: resolvedId)
          let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
          let rot = Int32(CGDisplayRotation(resolvedId).rounded())
@@ -516,7 +1122,7 @@ index 752b76b..9f19c26 100644
              // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
              let wingW = round(targetFrame.width * 0.405)
              let leftRect = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: wingW, height: targetFrame.height)
-@@ -2001,6 +2112,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2001,6 +2368,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.appearance = appAppearance
          calloutOverlay.setDark(effectiveDark)
          keyView.isDarkAppearance = effectiveDark
@@ -524,7 +1130,7 @@ index 752b76b..9f19c26 100644
          topBarView.isDarkAppearance = effectiveDark
          candidateGridView.isDarkAppearance = effectiveDark
          updateBackdrop()
-@@ -2009,7 +2121,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2009,7 +2377,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
      private func updateBackdrop() {
          let radius: CGFloat = (presentationMode == .floating) ? 22 : 20
@@ -533,7 +1139,7 @@ index 752b76b..9f19c26 100644
          let floating = (presentationMode == .floating)
          guard lastBackdropDark != effectiveDark || lastBackdropFloating != floating || lastBackdropRadius != radius || lastBackdropSplit != split else { return }
          lastBackdropDark = effectiveDark
-@@ -2060,17 +2172,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2060,17 +2428,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
          let view = OPDDockFloatMenuView(
              currentMode: presentationMode,
@@ -557,7 +1163,7 @@ index 752b76b..9f19c26 100644
      }
  
      func keyboardViewDidRequestEmoji() {
-@@ -2109,6 +2226,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2109,6 +2482,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
      func keyboardViewDidRequestDictation() {
          dismissPopover()
@@ -565,7 +1171,7 @@ index 752b76b..9f19c26 100644
          // Trigger macOS native Dictation (default Globe/Fn double-tap or DictationIM)
          if let src = CGEventSource(stateID: .hidSystemState) {
              for i in 0..<2 {
-@@ -2163,6 +2281,26 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2163,6 +2537,26 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
          keyView.inputContextKind = effectiveKind
          topBarView.contextKind = effectiveKind
@@ -592,7 +1198,7 @@ index 752b76b..9f19c26 100644
          if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
              quickType.clear()
              topBarView.quickTypeCandidates = []
-@@ -2206,8 +2344,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2206,8 +2600,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if expanded {
              candidateGridView.candidateState = topBarView.candidateState
          }
@@ -602,7 +1208,7 @@ index 752b76b..9f19c26 100644
      }
  
      // MARK: - OPDTopBarDelegate
-@@ -2237,6 +2374,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2237,6 +2630,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              let partialCount = quickType.currentPartialWord.count
              keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
              quickType.clear()
@@ -611,7 +1217,7 @@ index 752b76b..9f19c26 100644
          case .openMoreMenu:
              keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
          case .spacer:
-@@ -2245,6 +2384,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2245,6 +2640,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidSelectCandidate(index: Int, generation: UInt64) {
@@ -627,7 +1233,7 @@ index 752b76b..9f19c26 100644
          imeIPC?.send(.selectCandidate(index: index, generation: generation))
          if isCandidateGridExpanded {
              setCandidateGridExpanded(false)
-@@ -2252,6 +2400,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2252,6 +2656,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidTapPreeditRaw() {
@@ -641,7 +1247,7 @@ index 752b76b..9f19c26 100644
          imeIPC?.send(.commitRaw)
          setCandidateGridExpanded(false)
      }
-@@ -2262,11 +2417,205 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2262,11 +2673,205 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidRequestMoreCandidates() {
@@ -848,6 +1454,24 @@ index 752b76b..9f19c26 100644
          let units = Array(text.utf16)
          var offset = 0
          while offset < units.count {
+@@ -2418,7 +3023,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     // Auto-hides while the keyboard panel itself is visible so it never overlaps keys.
+     // -------------------------------------------------------------------------
+     private func updateEdgeCapsuleVisibility() {
+-        if !showEdgeCapsule || isVisible {
++        if nativeLockSpaceActive || !showEdgeCapsule || isVisible {
+             edgeCapsulePanel?.orderOut(nil)
+             syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+             return
+@@ -2485,7 +3090,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+     }
+ 
+     private func updateEdgeCapsuleAppearance() {
+-        if !showEdgeCapsule || isVisible {
++        if nativeLockSpaceActive || !showEdgeCapsule || isVisible {
+             edgeCapsulePanel?.orderOut(nil)
+             return
+         }
 diff --git a/tools/tablet-ui/Keyboard/OPDTopBarView.swift b/tools/tablet-ui/Keyboard/OPDTopBarView.swift
 index 4eb9d3f..e59e1ef 100644
 --- a/tools/tablet-ui/Keyboard/OPDTopBarView.swift
