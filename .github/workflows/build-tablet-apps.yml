@@ -1,0 +1,179 @@
+name: build sheng macOS tablet companion apps (fast)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apps:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Checkout ShengTabletUI (PR #360), ErhaiTouchKeyboard (OnePlus Pad 2 Pro), and PadFpsHud (iceland)
+        run: |
+          git clone --depth 1 --branch feat/rotation-vkbd-upstream https://github.com/s89287021/UniXNU-sheng.git src-sheng-ui
+          git clone --depth 1 https://github.com/yzddmr6/onepluspad-2pro-macos.git src-erhai
+          git clone --depth 1 https://github.com/UniXNU/UniXNU-iceland.git src-iceland
+
+      - name: Build ShengTabletUI.app (16K page signed + virtual HID & accessibility entitlements)
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+        run: |
+          mkdir -p out-bundle
+          python3 src-sheng-ui/scripts/build-tablet-ui.py out-bundle/sheng-tablet-ui
+          # 补充虚拟 HID 键盘与辅助功能 entitlements，确保在标准 v1.1.2 内核上 iohid/cgevent 后端即装即用
+          cat > /tmp/sheng-ui.entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.hid.virtual.device</key>
+            <true/>
+            <key>com.apple.private.tcc.allow</key>
+            <array>
+              <string>kTCCServiceAccessibility</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --sign - --pagesize 16384 --identifier org.unixnu.sheng.tabletui.app \
+            --entitlements /tmp/sheng-ui.entitlements.plist out-bundle/sheng-tablet-ui/ShengTabletUI.app
+          codesign --verify --strict out-bundle/sheng-tablet-ui/ShengTabletUI.app
+          ls -lh out-bundle/sheng-tablet-ui/
+
+      - name: Build PadFpsHud (帧率浮窗.app, 16K page signed)
+        run: |
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          APP="out-bundle/帧率浮窗.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp src-iceland/tools/PadFpsHud/Info.plist "$APP/Contents/Info.plist"
+          xcrun clang -arch arm64 -mmacosx-version-min=15.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall \
+            src-iceland/tools/PadFpsHud/main.m \
+            -framework Cocoa -framework IOKit -framework QuartzCore -framework CoreGraphics \
+            -o "$APP/Contents/MacOS/PadFpsHud"
+          codesign --force --sign - --pagesize 16384 --identifier com.unixnu.padfpshud "$APP"
+          codesign --verify --strict "$APP"
+          ls -lh "$APP/Contents/MacOS/PadFpsHud"
+
+      - name: Build ErhaiTouchKeyboard + erhai-osk adapted for sheng (16K page signed)
+        continue-on-error: true
+        run: |
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          OSK_OUT="out-bundle/erhai-osk"
+          mkdir -p "$OSK_OUT/usr/local/libexec" "$OSK_OUT/Library/LaunchAgents" \
+            "$OSK_OUT/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS" \
+            "$OSK_OUT/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/Resources/en.lproj" \
+            "$OSK_OUT/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/Resources/zh-Hans.lproj"
+          cp -r src-erhai/userland/osk /tmp/osk-src
+          # 将 Sm8750TouchScreen 适配为小米平板 6S Pro 的 NativeHidInput 触控设备
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/osk-src/TouchKeyboard.m')
+          s = p.read_text(encoding='utf-8')
+          s = s.replace('IOServiceMatching("Sm8750TouchScreen")', 'IOServiceMatching("NativeHidInput")')
+          p.write_text(s, encoding='utf-8')
+          PY
+          COMMON_FLAGS=(-arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" -O2 -fobjc-arc -fblocks \
+            -I src-erhai/drivers/common/include \
+            '-DTOUCH_KEYBOARD_ID="org.erhai.inputmethod.touchkeyboard"' \
+            '-DTOUCH_KEYBOARD_PRODUCT="ErhaiTouchKeyboard"' \
+            '-DTOUCH_KEYBOARD_APP="/Library/Input Methods/ErhaiTouchKeyboard.app"')
+
+          xcrun clang "${COMMON_FLAGS[@]}" /tmp/osk-src/erhai-osk.m \
+            -framework Carbon -framework CoreFoundation -framework CoreGraphics -framework Foundation -framework IOKit \
+            -o "$OSK_OUT/usr/local/libexec/erhai-osk"
+          cat > /tmp/osk-agent.ent.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>com.apple.private.accessibility.visuals</key><true/>
+          </dict></plist>
+          EOF
+          codesign --force --sign - --pagesize 16384 --identifier org.erhai.osk \
+            --entitlements /tmp/osk-agent.ent.plist "$OSK_OUT/usr/local/libexec/erhai-osk"
+
+          # TouchKeyboard 依赖 SkyLight 私有框架（优先链接 SDK SkyLight，否则 dynamic_lookup）
+          SKY_ARGS=(-Wl,-undefined,dynamic_lookup)
+          if [ -d "$SDK/System/Library/PrivateFrameworks/SkyLight.framework" ]; then
+            SKY_ARGS=(-F"$SDK/System/Library/PrivateFrameworks" -framework SkyLight)
+          fi
+          xcrun clang "${COMMON_FLAGS[@]}" /tmp/osk-src/TouchKeyboard.m \
+            -framework Carbon -framework CoreFoundation -framework CoreGraphics -framework Foundation -framework IOKit \
+            -framework AppKit -framework ApplicationServices -framework InputMethodKit -framework QuartzCore \
+            "${SKY_ARGS[@]}" \
+            -o "$OSK_OUT/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard"
+
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          app = Path('out-bundle/erhai-osk/Library/Input Methods/ErhaiTouchKeyboard.app')
+          info = dict(
+              CFBundleDevelopmentRegion='en',
+              CFBundleDisplayName='On-Screen Keyboard',
+              CFBundleExecutable='ErhaiTouchKeyboard',
+              CFBundleIdentifier='org.erhai.inputmethod.touchkeyboard',
+              CFBundleName='On-Screen Keyboard',
+              CFBundlePackageType='APPL',
+              LSMinimumSystemVersion='14.0',
+              LSUIElement=True,
+              InputMethodType='palette',
+              ComponentInvisibleInSystemUI=True,
+              InputMethodConnectionName='org.erhai.inputmethod.touchkeyboard_Connection',
+              InputMethodServerControllerClass='TouchKeyboardController',
+              tsInputMethodCharacterRepertoireKey=['Latn'],
+          )
+          (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+          for lang, title in (('en', 'On-Screen Keyboard'), ('zh-Hans', '屏幕键盘')):
+              (app / f'Contents/Resources/{lang}.lproj/InfoPlist.strings').write_bytes(
+                  plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title})
+              )
+          PY
+
+          cat > /tmp/osk-app.ent.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>com.apple.developer.hid.virtual.device</key><true/>
+            <key>com.apple.private.SkyLight.accessibility.ui</key><true/>
+            <key>com.apple.private.tcc.allow</key><array><string>kTCCServiceAccessibility</string></array>
+          </dict></plist>
+          EOF
+          codesign --force --sign - --pagesize 16384 --identifier org.erhai.inputmethod.touchkeyboard \
+            --entitlements /tmp/osk-app.ent.plist "$OSK_OUT/Library/Input Methods/ErhaiTouchKeyboard.app"
+          cp /tmp/osk-src/*.plist "$OSK_OUT/Library/LaunchAgents/"
+          echo "ErhaiTouchKeyboard built OK!"
+
+      - name: Package and upload Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          tar -czf dist/sheng-tablet-apps.tar.gz -C out-bundle .
+          (cd dist && shasum -a 256 sheng-tablet-apps.tar.gz > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+          tag="sheng-tablet-apps-${GITHUB_RUN_ID}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "sheng macOS 27.3 tablet companion apps (run ${GITHUB_RUN_NUMBER})" \
+            --notes "ShengTabletUI + PadFpsHud + ErhaiTouchKeyboard (16K page ad-hoc signed)" \
+            dist/*
