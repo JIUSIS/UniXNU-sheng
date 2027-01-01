@@ -31,7 +31,7 @@ index e6bdcc1..868d053 100755
  sign(bin_dir / 'sheng-hid-probe', 'org.unixnu.sheng.tabletui.hidprobe')
  
 diff --git a/tools/tablet-ui/App/main.swift b/tools/tablet-ui/App/main.swift
-index 05f953e..6e56dc9 100644
+index 05f953e..9337be8 100644
 --- a/tools/tablet-ui/App/main.swift
 +++ b/tools/tablet-ui/App/main.swift
 @@ -30,6 +30,8 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -43,7 +43,23 @@ index 05f953e..6e56dc9 100644
              "KbdSilenceOnExternalKeyboard": true,  // auto-hide when WN8030 cover keyboard is attached
              "KbdAutoPopupEnabled": false,          // AX auto-popup intentionally off for minimal footprint
              "KbdDoubleTapToShowEnabled": false,
-@@ -165,7 +167,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -68,10 +70,13 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+             NSWorkspace.shared.notificationCenter.addObserver(
+                 self, selector: #selector(loginWindowSessionBecameActive),
+                 name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
++            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                 self?.showKeyboardInLoginWindow()
+             }
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
++            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
++                self?.showKeyboardInLoginWindow()
++            }
++            DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+                 self?.showKeyboardInLoginWindow()
+             }
+             print("[ShengTabletUI] LoginWindow session: auto-showing soft keyboard pid=\(getpid()) euid=\(geteuid()) backend=\(bridge.activeBackendDescription)")
+@@ -165,7 +170,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          menu.addItem(backendMenuItem)
  
          if bridge.usingCGEventBackend && !bridge.accessibilityTrusted {
@@ -52,7 +68,7 @@ index 05f953e..6e56dc9 100644
              tcc.target = self
              menu.addItem(tcc)
          }
-@@ -188,6 +190,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -188,6 +193,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          capsule.state = kbd.showEdgeCapsule ? .on : .off
          menu.addItem(capsule)
  
@@ -69,7 +85,7 @@ index 05f953e..6e56dc9 100644
          let dock = NSMenuItem(title: "键盘布局：底部 Dock", action: #selector(useDockMode), keyEquivalent: "")
          dock.target = self
          dock.state = (kbd.presentationMode == .docked) ? .on : .off
-@@ -278,7 +290,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -278,7 +293,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
      }
  
      @objc private func openAccessibilitySettings() {
@@ -78,7 +94,7 @@ index 05f953e..6e56dc9 100644
              NSWorkspace.shared.open(url)
          }
      }
-@@ -293,8 +305,17 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -293,8 +308,17 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          bridge.refreshNow()
      }
  
@@ -96,7 +112,7 @@ index 05f953e..6e56dc9 100644
          kbd.showEdgeCapsule = true
          kbd.show(animated: false)
          print("[ShengTabletUI] LoginWindow show(animated:false) -> visible=\(kbd.isVisible) status=\(bridge.lastStatusMessage ?? "-")")
-@@ -305,6 +326,14 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -305,6 +329,14 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          kbd.showEdgeCapsule.toggle()
      }
  
@@ -110,6 +126,39 @@ index 05f953e..6e56dc9 100644
 +
      @objc private func useDockMode() { kbd.presentationMode = .docked }
      @objc private func useFloatingMode() { kbd.presentationMode = .floating }
+ 
+@@ -339,8 +371,9 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+ 
+     @objc private func switchToLoginWindow() {
+         // Same loginwindow session switch OPPO uses (Path 2B), without touching authdb or OPDUnlock.
+-        // Launches the LaunchAgent in LoginWindow session (LimitLoadToSessionType includes LoginWindow)
+-        // where the soft keyboard can be summoned via its edge capsule to type into Apple's native password field.
++        // 切换至 LoginWindow (uid 0) 前先同步停止键盘音频引擎，防止 audioaccessoryd 退出时卡死
++        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.35)
++        bridge.clearAllKeys()
+         typealias SACVoidFn = @convention(c) () -> Void
+         guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY),
+               let sym = dlsym(handle, "SACSwitchToLoginWindow") else {
+diff --git a/tools/tablet-ui/Keyboard/OPDInputSourceManager.swift b/tools/tablet-ui/Keyboard/OPDInputSourceManager.swift
+index 63df6aa..61dfec6 100644
+--- a/tools/tablet-ui/Keyboard/OPDInputSourceManager.swift
++++ b/tools/tablet-ui/Keyboard/OPDInputSourceManager.swift
+@@ -122,8 +122,14 @@ final class OPDInputSourceManager: ObservableObject {
+             isChineseActive = isZh
+         }
+ 
+-        let hidFlags = CGEventSource.flagsState(.hidSystemState)
+-        isCapsLockOn = hidFlags.contains(.maskAlphaShift)
++        // 在 macOS 27.3 LoginWindow 会话 (euid < 500) 下调用 CGEventSource.flagsState(.hidSystemState)
++        // 会触发 SkyLight CGSEventSourceForID -> CGSEventSourceShutdown 内部 mutex 死锁，必须改用 NSEvent.modifierFlags
++        if geteuid() >= 500 {
++            let hidFlags = CGEventSource.flagsState(.hidSystemState)
++            isCapsLockOn = hidFlags.contains(.maskAlphaShift)
++        } else {
++            isCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
++        }
+         onChange?()
+     }
  
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift b/tools/tablet-ui/Keyboard/OPDKeyboardLayout.swift
 index dc04a47..bf42108 100644
@@ -170,7 +219,7 @@ index dc04a47..bf42108 100644
                  items.append(OPDTopBarItem(
                      id: "tb_redo",
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
-index 752b76b..13e8413 100644
+index 752b76b..9f19c26 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 +++ b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 @@ -599,13 +599,18 @@ private struct OPDComboDeckPopoverView: View {
@@ -192,7 +241,15 @@ index 752b76b..13e8413 100644
              menuRow(icon: "rectangle.bottomhalf.inset.filled", title: "停靠底部全宽", selected: currentMode == .docked) {
                  onChoose(.docked)
              }
-@@ -978,9 +983,11 @@ final class OPDPrecisionLongPressAssist {
+@@ -924,6 +929,7 @@ final class OPDPrecisionLongPressAssist {
+         // Convert AppKit bottom-left screen point to CGEvent top-left display point
+         let cgPt = CGPoint(x: pt.x, y: scr.frame.maxY - pt.y)
+         showPulseRing(atScreenPoint: pt)
++        guard geteuid() >= 500 else { return }
+         if let src = CGEventSource(stateID: .hidSystemState) {
+             let rDown = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: cgPt, mouseButton: .right)
+             let rUp   = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: cgPt, mouseButton: .right)
+@@ -978,9 +984,11 @@ final class OPDPrecisionLongPressAssist {
  // -----------------------------------------------------------------------------
  @available(macOS 26.0, *)
  @MainActor
@@ -205,7 +262,7 @@ index 752b76b..13e8413 100644
      private static let prefKeyLandscape   = "KbdLandscapeLayoutStyle"
      private static let prefKeyCapsule     = "KbdShowEdgeCapsule"
      private static let prefKeyAutoPopup   = "KbdAutoPopupEnabled"
-@@ -1001,6 +1008,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1001,6 +1009,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              let floating = (presentationMode == .floating)
              keyView.isCompactFloating = floating
              keyView.isSplitLayout = (presentationMode == .split)
@@ -213,7 +270,7 @@ index 752b76b..13e8413 100644
              topBarView.isFloating = floating
              candidateGridView.isFloating = floating
              updateBackdrop()
-@@ -1010,6 +1018,33 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1010,6 +1019,33 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              }
          }
      }
@@ -247,7 +304,7 @@ index 752b76b..13e8413 100644
      @Published var landscapeLayoutStyle: OPDLandscapeLayoutStyle = .comfort {
          didSet {
              UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
-@@ -1096,6 +1131,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1096,6 +1132,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      private let backdropView: OPDKeyboardBackdropView
      private let topBarView: OPDTopBarView
      private let keyView: OPDMultiTouchKeyView
@@ -256,7 +313,7 @@ index 752b76b..13e8413 100644
      private let candidateGridView: OPDCandidateGridView
      private let calloutPanel: OPDNonActivatingPanel
      private let calloutOverlay: OPDKeyCalloutOverlayView
-@@ -1133,6 +1170,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1133,6 +1171,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      /// Clears active Rime composition & candidate bar when the user taps outside the keyboard
      /// panel (e.g. blank area inside TextEdit) without changing the focused AXTextArea.
      func clearCompositionOnExternalTap() {
@@ -268,7 +325,7 @@ index 752b76b..13e8413 100644
          guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
          imeIPC?.send(.clearComposition)
          handleCandidateSnapshot(.empty)
-@@ -1169,6 +1211,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1169,6 +1212,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
          topBarView = OPDTopBarView(frame: .zero)
          keyView = OPDMultiTouchKeyView(frame: initRect)
@@ -276,7 +333,7 @@ index 752b76b..13e8413 100644
          candidateGridView = OPDCandidateGridView(frame: .zero)
          candidateGridView.isHidden = true
  
-@@ -1181,6 +1224,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1181,6 +1225,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          container.addSubview(backdropView)
          container.addSubview(topBarView)
          container.addSubview(keyView)
@@ -284,7 +341,7 @@ index 752b76b..13e8413 100644
          container.addSubview(candidateGridView)
          panel.contentView = container
  
-@@ -1214,14 +1258,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1214,14 +1259,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          keyView.keySoundEnabled = keySoundEnabled
          keyView.quickPathEnabled = quickPathEnabled
          keyView.enableDynamicHitBias = dynamicHitBiasEnabled
@@ -309,7 +366,7 @@ index 752b76b..13e8413 100644
      private func topBarHeight(floating: Bool) -> CGFloat {
          floating ? 38.0 : 44.0
      }
-@@ -1237,6 +1291,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1237,6 +1292,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          backdropView.frame = NSRect(origin: .zero, size: size)
          topBarView.frame = NSRect(x: inset, y: inset + kvH, width: innerW, height: tbH)
          keyView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
@@ -317,7 +374,7 @@ index 752b76b..13e8413 100644
          candidateGridView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
      }
  
-@@ -1257,6 +1312,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1257,6 +1313,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func start() {
@@ -332,7 +389,7 @@ index 752b76b..13e8413 100644
          quickType.onCandidatesUpdated = { [weak self] cands in
              guard let self else { return }
              self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
-@@ -1454,6 +1517,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1454,6 +1518,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if ud.object(forKey: Self.prefKeyFloat) != nil {
              presentationMode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyFloat)) ?? .docked
          }
@@ -350,7 +407,24 @@ index 752b76b..13e8413 100644
          if ud.object(forKey: Self.prefKeyLandscape) != nil {
              landscapeLayoutStyle = OPDLandscapeLayoutStyle(rawValue: ud.integer(forKey: Self.prefKeyLandscape)) ?? .comfort
          }
-@@ -1499,6 +1573,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1484,6 +1559,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         if ud.object(forKey: Self.prefKeyLongPress) != nil {
+             precisionLongPressRightClick = ud.bool(forKey: Self.prefKeyLongPress)
+         }
++        // LoginWindow 会话 (euid < 500) 下关闭按键音频与云联想，且默认 26 键并启用边缘胶囊，避免触碰 CoreAudio/网络
++        if geteuid() < 500 {
++            keySoundEnabled = false
++            isT9Mode = false
++            t9CloudEnabled = false
++            t9Engine.cloudEnabled = false
++            t9Engine.suppressCloudForSecurity = true
++            showEdgeCapsule = true
++            precisionLongPressRightClick = false
++        }
+         if let data = ud.data(forKey: Self.prefKeyCustomSlots),
+            let decoded = try? JSONDecoder().decode([OPDCustomShortcut].self, from: data),
+            !decoded.isEmpty {
+@@ -1499,6 +1584,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          case "docked":      presentationMode = .docked
          case "floating":    presentationMode = .floating
          case "split":       presentationMode = .split
@@ -360,7 +434,7 @@ index 752b76b..13e8413 100644
          case "landscape:comfort": landscapeLayoutStyle = .comfort
          case "landscape:pro":     landscapeLayoutStyle = .pro
          case "theme:auto":  themeMode = .system
-@@ -1567,6 +1644,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1567,6 +1655,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                  "visible": isVisible,
                  "trusted": AXIsProcessTrusted(),
                  "mode": presentationMode.rawValue,
@@ -370,7 +444,21 @@ index 752b76b..13e8413 100644
                  "landscapeStyle": landscapeLayoutStyle.rawValue,
                  "isPortrait": keyView.isPortrait,
                  "ctx": keyView.inputContextKind.rawValue,
-@@ -1706,7 +1786,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1687,7 +1778,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         dismissPopover()
+         applyEffectiveAppearance()
+         // Instant CapsLock flag sync without blocking on full Carbon TIS list IPC
+-        keyView.isCapsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
++        // LoginWindow (euid < 500) 下严禁调用 CGEventSource.flagsState(.hidSystemState) 以避免 SkyLight 死锁
++        if geteuid() >= 500 {
++            keyView.isCapsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
++        } else {
++            keyView.isCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
++        }
+ 
+         // Context-Aware Layout & Top Bar Sync (fixes Safari showing Terminal shortcuts!)
+         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
+@@ -1706,7 +1802,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
          // without moving or resizing the active application window.
          if presentationMode == .floating && !ff.isEmpty {
@@ -381,7 +469,7 @@ index 752b76b..13e8413 100644
              floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                  focusedFrame: ff,
                  floatingSize: floatSize,
-@@ -1834,6 +1916,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1834,6 +1932,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.orderOut(nil)
          keyboardViewDidHideVariants()
          keyView.resetAllInputState(sendClear: true)
@@ -391,7 +479,7 @@ index 752b76b..13e8413 100644
          quickType.clear()
          setCandidateGridExpanded(false)
          imeIPC?.send(.clearComposition)
-@@ -1899,8 +1984,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1899,8 +2000,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let vf = scr?.visibleFrame ?? sf
  
          if presentationMode == .floating {
@@ -402,7 +490,7 @@ index 752b76b..13e8413 100644
              var origin = floatingOrigin ?? NSPoint(
                  x: vf.maxX - w - 16,
                  y: vf.minY + 18
-@@ -1909,6 +1994,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1909,6 +2010,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              origin.y = min(max(origin.y, sf.minY + 6), vf.maxY - h - 6)
              floatingOrigin = origin
              return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
@@ -419,7 +507,7 @@ index 752b76b..13e8413 100644
          } else if presentationMode == .split {
              // Split Thumb Keyboard (iPadOS style): full-width frame with 22% transparent trackpad center gap
              let marginX: CGFloat = 6
-@@ -1969,7 +2064,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1969,7 +2080,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let scr = opdBuiltinNSScreen(displayID: resolvedId)
          let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
          let rot = Int32(CGDisplayRotation(resolvedId).rounded())
@@ -428,7 +516,7 @@ index 752b76b..13e8413 100644
              // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
              let wingW = round(targetFrame.width * 0.405)
              let leftRect = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: wingW, height: targetFrame.height)
-@@ -2001,6 +2096,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2001,6 +2112,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.appearance = appAppearance
          calloutOverlay.setDark(effectiveDark)
          keyView.isDarkAppearance = effectiveDark
@@ -436,7 +524,7 @@ index 752b76b..13e8413 100644
          topBarView.isDarkAppearance = effectiveDark
          candidateGridView.isDarkAppearance = effectiveDark
          updateBackdrop()
-@@ -2009,7 +2105,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2009,7 +2121,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
      private func updateBackdrop() {
          let radius: CGFloat = (presentationMode == .floating) ? 22 : 20
@@ -445,7 +533,7 @@ index 752b76b..13e8413 100644
          let floating = (presentationMode == .floating)
          guard lastBackdropDark != effectiveDark || lastBackdropFloating != floating || lastBackdropRadius != radius || lastBackdropSplit != split else { return }
          lastBackdropDark = effectiveDark
-@@ -2060,17 +2156,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2060,17 +2172,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
          let view = OPDDockFloatMenuView(
              currentMode: presentationMode,
@@ -469,7 +557,15 @@ index 752b76b..13e8413 100644
      }
  
      func keyboardViewDidRequestEmoji() {
-@@ -2163,6 +2264,26 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2109,6 +2226,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+ 
+     func keyboardViewDidRequestDictation() {
+         dismissPopover()
++        guard geteuid() >= 500 else { return }
+         // Trigger macOS native Dictation (default Globe/Fn double-tap or DictationIM)
+         if let src = CGEventSource(stateID: .hidSystemState) {
+             for i in 0..<2 {
+@@ -2163,6 +2281,26 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
          keyView.inputContextKind = effectiveKind
          topBarView.contextKind = effectiveKind
@@ -496,7 +592,7 @@ index 752b76b..13e8413 100644
          if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
              quickType.clear()
              topBarView.quickTypeCandidates = []
-@@ -2206,8 +2327,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2206,8 +2344,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if expanded {
              candidateGridView.candidateState = topBarView.candidateState
          }
@@ -506,7 +602,7 @@ index 752b76b..13e8413 100644
      }
  
      // MARK: - OPDTopBarDelegate
-@@ -2237,6 +2357,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2237,6 +2374,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              let partialCount = quickType.currentPartialWord.count
              keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
              quickType.clear()
@@ -515,7 +611,7 @@ index 752b76b..13e8413 100644
          case .openMoreMenu:
              keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
          case .spacer:
-@@ -2245,6 +2367,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2245,6 +2384,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidSelectCandidate(index: Int, generation: UInt64) {
@@ -531,7 +627,7 @@ index 752b76b..13e8413 100644
          imeIPC?.send(.selectCandidate(index: index, generation: generation))
          if isCandidateGridExpanded {
              setCandidateGridExpanded(false)
-@@ -2252,6 +2383,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2252,6 +2400,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidTapPreeditRaw() {
@@ -545,7 +641,7 @@ index 752b76b..13e8413 100644
          imeIPC?.send(.commitRaw)
          setCandidateGridExpanded(false)
      }
-@@ -2262,11 +2400,204 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2262,11 +2417,205 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidRequestMoreCandidates() {
@@ -747,7 +843,8 @@ index 752b76b..13e8413 100644
 +        }
 +
 +        // 3. 标准路径（已授「设备控制和数据访问」权限）：直接通过 CGEvent 零延迟、不触碰剪贴板上屏
-+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
++        // LoginWindow (euid < 500) 下严禁调用 CGEventSource(.hidSystemState)，ASCII 已在上方走内核 HID 直出
++        guard geteuid() >= 500, let src = CGEventSource(stateID: .hidSystemState) else { return }
          let units = Array(text.utf16)
          var offset = 0
          while offset < units.count {

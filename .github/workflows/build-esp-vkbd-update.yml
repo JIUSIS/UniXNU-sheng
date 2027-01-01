@@ -14,6 +14,10 @@ on:
         description: "复用原 data.dbr 与 unique-chip-id 的 Draft Release 标签"
         type: string
         default: "sheng-macos-multiboot-53015035254-1"
+      skip_kernel:
+        description: "仅快速编译 T9 V5 ShengTabletUI（跳过 20 分钟内核编译）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -85,6 +89,7 @@ jobs:
           path: dist-t9/
 
   build-esp-vkbd:
+    if: ${{ !inputs.skip_kernel }}
     runs-on: macos-26
     timeout-minutes: 180
     env:
@@ -323,6 +328,7 @@ jobs:
           path: dist-esp/
 
   publish-draft-release:
+    if: ${{ !inputs.skip_kernel }}
     needs: [build-t9-vkbd, build-esp-vkbd]
     runs-on: ubuntu-latest
     steps:
