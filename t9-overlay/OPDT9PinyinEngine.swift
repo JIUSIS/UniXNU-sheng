@@ -1,35 +1,32 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 原生中文 T9 九宫格拼音引擎 V3
+// 原生中文 T9 九宫格拼音引擎 V4（联网云联想 + 自由组词 + 自学习词库）
 // 特性：
-//   - UTF-8 字节级极速加载（约 19 万高频词条 ~150ms 异步就绪）
-//   - 跨段音节 & 单声母自由筛选：例如输入 96226，左侧既显示 wo/yo，也直接展示下一段 ·ban/·bao/·cao/·can/·b/·c，点一下即锁定过滤！
-//   - 首字前排保底：多段输入时前排兼顾整词与首段高频单字（如「我」），点单字后保留剩余数字自由选后续字
-//   - 自动造词永久记忆：自由分步拼出的任意词句（如 我+宝 -> 我宝、九+思+平+板 -> 九思平板）自动学会并持久化保存，下次直接首推！
-//   - Viterbi 多路径整句拼词 + 多拼音路径多样性保底 + 简拼 + 本地词频记忆
+//   - 联网云端整句拼音联想（www.google.cn/inputtools/request，国内直连 ~60ms HTTP/2 复用）
+//     配合 Beam Search Top-3 拼音假说并发打分，日常口语长句（如“今天天气怎么样”“在干嘛”“我不知道怎么办”）秒出！
+//   - 联网下一词连续预测（www.baidu.com/sugrec + 本地口语接续，选完词后自动推荐后续日常字词句）
+//   - 密码框自动严格禁用联网，断网/超时静默无缝回退本地 18.8 万词库
+//   - 跨段音节 & 单声母自由过滤 + 首字前排保底 + 自动造词永久记忆 (t9_user_phrases.json)
 
 import Foundation
 
 public struct OPDT9Candidate: Equatable, Sendable {
     public let text: String
     public let pinyin: String
-    /// 选中后从 rawInput 中需要消耗掉的字符数（含已锁定音节对应的位数与隔音符）
+    /// 选中后从 rawInput 中需要消耗掉的字符数（0 表示下一词联想候选，不消耗 rawInput）
     public let consumedRawCount: Int
     /// 选中后消耗掉的已锁定音节数
     public let consumedLockedCount: Int
     public let score: Int
+    public let isFollowUp: Bool
+    public let isCloud: Bool
 }
 
 public struct OPDT9SyllableOption: Equatable, Sendable {
-    /// 左侧栏显示的文本（本段显示如 "wo"/"ban"，跨第二段快捷锁定显示如 "·ban"/"·bao"/"·b"）
     public let displayLabel: String
-    /// 实际锁定的音节或声母前缀（如 "wo"、"bao"、"b"）
     public let syllable: String
-    /// 该音节本身占用的数字位数（若是单声母前缀，代表它约束的是当前段，不强行切走后面数字，仅记为 prefix 约束）
     public let digitCount: Int
-    /// 若为跨段快捷选项（如在 96226 未锁首段时直接点 ·bao），需要先自动锁定的前置音节与位数
     public let autoLockPrefixSyllable: String?
     public let autoLockPrefixRawLen: Int
-    /// 是否为单声母前缀过滤（如 "b"、"c"）
     public let isInitialPrefix: Bool
     public let isLocked: Bool
     public let weight: Int
@@ -39,9 +36,13 @@ public struct OPDT9QueryResult: Equatable, Sendable {
     public let preedit: String
     public let candidates: [OPDT9Candidate]
     public let syllables: [OPDT9SyllableOption]
+    /// 仅在存在未上屏数字串时为 true（纯下一词联想时为 false，以免干扰退格/空格/左侧标点）
     public let isComposing: Bool
+    public let isShowingFollowUp: Bool
 
-    public static let empty = OPDT9QueryResult(preedit: "", candidates: [], syllables: [], isComposing: false)
+    public static let empty = OPDT9QueryResult(
+        preedit: "", candidates: [], syllables: [], isComposing: false, isShowingFollowUp: false
+    )
 }
 
 private struct OPDT9DictEntry: Sendable {
@@ -65,6 +66,14 @@ private struct OPDT9LockedPart: Equatable {
     let isInitialPrefix: Bool
 }
 
+private struct OPDT9CloudItem: Sendable {
+    let text: String
+    let pinyin: String
+    let matchedChars: Int
+    let totalQueryChars: Int
+    let rank: Int
+}
+
 @MainActor
 public final class OPDT9PinyinEngine {
     private static let charToDigit: [Character: Character] = [
@@ -78,6 +87,35 @@ public final class OPDT9PinyinEngine {
         "w": "9", "x": "9", "y": "9", "z": "9",
     ]
 
+    // 高频日常口语本地瞬时下一词接续表（0ms 立即出，云端结果回来后追加融合）
+    private static let localFollowUps: [String: [String]] = [
+        "你": ["好", "们", "在干嘛", "有空吗", "在哪", "说", "看", "觉得", "要"],
+        "我": ["们", "也", "想", "觉得", "不知道", "现在", "已经", "可以", "刚"],
+        "他": ["们", "说", "现在", "已经", "也", "在"],
+        "她": ["们", "说", "现在", "已经", "也", "在"],
+        "今": ["天", "晚", "年"],
+        "今天": ["天气", "晚上", "下午", "怎么", "有空吗", "真好", "很忙", "休息"],
+        "明天": ["见", "天气", "上午", "下午", "晚上", "去", "有空吗"],
+        "昨天": ["晚上", "下午", "去", "说", "的事"],
+        "天气": ["怎么样", "真好", "不错", "很冷", "很热", "预报"],
+        "吃饭": ["了吗", "了没", "去", "吧", "时间"],
+        "在": ["干嘛", "哪", "家", "吗", "忙", "看", "外边"],
+        "怎么": ["了", "办", "样", "回事", "说", "弄", "搞"],
+        "什么": ["时候", "意思", "情况", "东西", "地方", "事"],
+        "为": ["什么", "了"],
+        "为什么": ["会", "不", "要", "这样", "这么"],
+        "不": ["知道", "用了", "好意思", "行", "错", "太", "一样", "可能"],
+        "好": ["的", "吧", "啊", "像", "看", "吃", "玩", "多了"],
+        "没": ["事", "问题", "关系", "有", "时间", "看"],
+        "可以": ["啊", "的", "吗", "了", "试试"],
+        "晚安": ["好梦", "早点睡"],
+        "早上": ["好", "起来"],
+        "下班": ["了吗", "了", "后", "回家"],
+        "回家": ["了吗", "了", "路上", "吃饭"],
+        "小米": ["平板", "手机", "澎湃"],
+        "九思": ["的", "平板", "你好"],
+    ]
+
     private var validSyllables: Set<String> = []
     private var digitsToSyllables: [String: [(syllable: String, weight: Int)]] = [:]
     private var prefixToSyllables: [String: [(syllable: String, weight: Int)]] = [:]
@@ -85,24 +123,46 @@ public final class OPDT9PinyinEngine {
     private var exactMap: [String: [OPDT9DictEntry]] = [:]
     private var abbrMap: [String: [OPDT9DictEntry]] = [:]
 
-    /// 本地单次选词频率：key = "\(pinyin)|\(word)" -> 次数
     private var userFreq: [String: Int] = [:]
-    /// 本地自动学习的自由组合词句：key = "\(pinyin)|\(word)" -> 用户词条
     private var userPhrases: [String: OPDT9UserPhrase] = [:]
 
     public private(set) var isLoaded: Bool = false
     public private(set) var totalEntries: Int = 0
 
-    // 当前组合状态
+    /// 联网云联想开关（密码框会自动抑制）
+    public var cloudEnabled: Bool = true
+    public var suppressCloudForSecurity: Bool = false
+
+    // 当前输入状态
     public private(set) var rawInput: String = ""
     private var lockedParts: [OPDT9LockedPart] = []
-    /// 当前同一串输入中用户分步选出的字/词缓冲（全部选完后自动合并学成新词条！）
     private var sessionWords: [String] = []
     private var sessionPinyins: [String] = []
-    /// 跨次连续输入短语学习（如先选「我」再 5 秒内选「宝」，中间无标点/回车，也能自动记住「我宝」）
+
+    // 跨次连续输入短语学习 + 下一词联想上下文
     private var prevCompletedWord: String = ""
     private var prevCompletedPinyin: String = ""
     private var prevCompletedTime: CFAbsoluteTime = 0
+    private var recentSentenceTail: String = ""
+    private var followUpWords: [String] = []
+
+    // 联网云联想状态（持久 HTTP/2 URLSession + 防抖 + 内存缓存）
+    private let cloudSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.8
+        cfg.timeoutIntervalForResource = 2.5
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+    private var cloudCache: [String: [OPDT9CloudItem]] = [:]
+    private var cloudFollowUpCache: [String: [String]] = [:]
+    private var activeCloudResults: [OPDT9CloudItem] = []
+    private var activeCloudQueryKey: String = ""
+    private var cloudDebounceWork: DispatchWorkItem?
+    private var cloudRequestSeq: UInt64 = 0
+    private var followUpRequestSeq: UInt64 = 0
 
     private var generation: UInt64 = 0
     public private(set) var currentResult: OPDT9QueryResult = .empty
@@ -156,7 +216,6 @@ public final class OPDT9PinyinEngine {
         }
     }
 
-    /// 将用户词条合入内存索引，立即生效（无需重启）
     private func injectUserPhraseIntoIndex(_ item: OPDT9UserPhrase) {
         let entry = OPDT9DictEntry(
             digits: item.digits,
@@ -170,7 +229,6 @@ public final class OPDT9PinyinEngine {
         bucket.insert(entry, at: 0)
         exactMap[item.digits] = bucket
 
-        // 2~4 字用户词同时加入简拼索引
         let syls = item.pinyin.split(separator: "'")
         if syls.count >= 2 && syls.count <= 4 {
             var abbr = ""
@@ -224,11 +282,21 @@ public final class OPDT9PinyinEngine {
         saveUserPhrase(word: word, pinyin: pinyin)
     }
 
-    /// 遇到标点、回车、空格或清空时断开连续造词上下文，避免把不相关的句子粘在一起
     public func breakPhraseContext() {
         prevCompletedWord = ""
         prevCompletedPinyin = ""
         prevCompletedTime = 0
+        recentSentenceTail = ""
+        clearFollowUpSuggestions()
+    }
+
+    public func clearFollowUpSuggestions() {
+        followUpRequestSeq &+= 1
+        guard !followUpWords.isEmpty else { return }
+        followUpWords.removeAll(keepingCapacity: true)
+        if rawInput.isEmpty {
+            recomputeAndNotify()
+        }
     }
 
     // MARK: - 词库加载（零 Substring 分配 UTF-8 字节扫描）
@@ -377,7 +445,7 @@ public final class OPDT9PinyinEngine {
                              count, self.userPhrases.count, self.validSyllables.count, elapsedMs))
                 fflush(stdout)
                 if !self.rawInput.isEmpty {
-                    self.recomputeAndNotify()
+                    self.recomputeAndNotify(triggerCloud: true)
                 }
             }
         }
@@ -395,7 +463,6 @@ public final class OPDT9PinyinEngine {
         self.validSyllables = Set(singles.keys)
         self.totalEntries = total
 
-        // 重新合入全部本地用户自学习词句
         for item in userPhrases.values {
             injectUserPhraseIntoIndex(item)
         }
@@ -441,18 +508,21 @@ public final class OPDT9PinyinEngine {
     // MARK: - 用户输入操作
 
     public var isComposing: Bool { !rawInput.isEmpty }
+    public var hasActiveCandidates: Bool { !rawInput.isEmpty || !followUpWords.isEmpty }
 
     public func appendDigit(_ digit: Character) {
         guard digit >= "2" && digit <= "9" else { return }
         guard rawInput.count < 28 else { return }
+        followUpWords.removeAll(keepingCapacity: true)
+        followUpRequestSeq &+= 1
         rawInput.append(digit)
-        recomputeAndNotify()
+        recomputeAndNotify(triggerCloud: true)
     }
 
     public func appendSeparator() {
         guard !rawInput.isEmpty, rawInput.last != "'" else { return }
         rawInput.append("'")
-        recomputeAndNotify()
+        recomputeAndNotify(triggerCloud: true)
     }
 
     @discardableResult
@@ -463,10 +533,9 @@ public final class OPDT9PinyinEngine {
             breakPhraseContext()
             return false
         }
-        // 如果末尾锁定了一个单声母过滤（rawLen == 0），先撤销这个声母过滤
         if let last = lockedParts.last, last.isInitialPrefix {
             lockedParts.removeLast()
-            recomputeAndNotify()
+            recomputeAndNotify(triggerCloud: true)
             return true
         }
         let lockedTotal = lockedParts.reduce(0) { $0 + $1.rawLen }
@@ -481,37 +550,39 @@ public final class OPDT9PinyinEngine {
         if rawInput.isEmpty {
             sessionWords.removeAll(keepingCapacity: true)
             sessionPinyins.removeAll(keepingCapacity: true)
+            activeCloudResults.removeAll(keepingCapacity: true)
+            activeCloudQueryKey = ""
         }
-        recomputeAndNotify()
+        recomputeAndNotify(triggerCloud: !rawInput.isEmpty)
         return true
     }
 
     public func clear() {
         sessionWords.removeAll(keepingCapacity: true)
         sessionPinyins.removeAll(keepingCapacity: true)
+        activeCloudResults.removeAll(keepingCapacity: true)
+        activeCloudQueryKey = ""
+        cloudDebounceWork?.cancel()
+        cloudRequestSeq &+= 1
         breakPhraseContext()
         guard !rawInput.isEmpty || !lockedParts.isEmpty else { return }
         rawInput = ""
         lockedParts.removeAll()
-        recomputeAndNotify()
+        recomputeAndNotify(triggerCloud: false)
     }
 
-    /// 左侧栏点击音节或声母（支持：点击已锁定项解锁、点击本段音节/声母锁定、点击跨段快捷音节自动连锁两段！）
     public func toggleSyllable(_ option: OPDT9SyllableOption) {
         if option.isLocked {
             if let idx = lockedParts.lastIndex(where: { $0.syllable == option.syllable }) {
                 lockedParts.removeSubrange(idx...)
-                recomputeAndNotify()
+                recomputeAndNotify(triggerCloud: true)
             }
             return
         }
 
-        // 先移除尾部临时单声母过滤（如果有），防止叠锁冲突
         if let last = lockedParts.last, last.isInitialPrefix {
             lockedParts.removeLast()
         }
-
-        // 跨段快捷锁定（例如在 96226 未锁首段时直接点了 ·bao 或 ·b，自动先锁首段 wo 再锁 bao / b）
         if let autoPrefix = option.autoLockPrefixSyllable, option.autoLockPrefixRawLen > 0 {
             lockedParts.append(OPDT9LockedPart(
                 syllable: autoPrefix,
@@ -530,25 +601,39 @@ public final class OPDT9PinyinEngine {
         }
 
         if option.isInitialPrefix {
-            // 单声母过滤：不消耗后续音节位数（rawLen = 0），只约束下一音节必须以该字母开头
             lockedParts.append(OPDT9LockedPart(syllable: option.syllable, rawLen: 0, isInitialPrefix: true))
         } else {
             let consume = min(option.digitCount, rem.count)
             guard consume > 0 else { return }
             lockedParts.append(OPDT9LockedPart(syllable: option.syllable, rawLen: skipSep + consume, isInitialPrefix: false))
         }
-        recomputeAndNotify()
+        recomputeAndNotify(triggerCloud: true)
     }
 
     public func selectCandidate(at index: Int) -> String? {
         guard index >= 0 && index < currentResult.candidates.count else { return nil }
         let cand = currentResult.candidates[index]
 
-        // 记录单次选中词频
+        // 情况 1：用户点击了“下一词云联想”词条（rawInput 为空）
+        if cand.isFollowUp {
+            let text = cand.text
+            recentSentenceTail = String((recentSentenceTail + text).suffix(6))
+            // 同步更新跨词自学习上下文
+            prevCompletedWord = ""
+            prevCompletedPinyin = ""
+            triggerFollowUpSuggestions(after: text)
+            return text
+        }
+
+        // 情况 2：正常 T9 候选词选词
         let ukey = "\(cand.pinyin)|\(cand.text)"
         userFreq[ukey, default: 0] += 1
 
-        // 累加本次组合会话，用于自由组词自动学习
+        // 如果是云端整句直接命中且词库里尚无此词，顺手记入本地自学习词库，下次离线也能 0ms 秒出！
+        if cand.isCloud && cand.text.count >= 2 && cand.text.count <= 10 && !cand.pinyin.isEmpty {
+            saveUserPhrase(word: cand.text, pinyin: cand.pinyin)
+        }
+
         sessionWords.append(cand.text)
         sessionPinyins.append(cand.pinyin)
 
@@ -556,16 +641,22 @@ public final class OPDT9PinyinEngine {
         if consumed >= rawInput.count {
             rawInput = ""
             lockedParts.removeAll()
+            activeCloudResults.removeAll(keepingCapacity: true)
+            activeCloudQueryKey = ""
+            cloudDebounceWork?.cancel()
+            cloudRequestSeq &+= 1
+
             let now = CFAbsoluteTimeGetCurrent()
+            let completedText: String
             if sessionWords.count >= 2 {
-                let fullWord = sessionWords.joined()
+                completedText = sessionWords.joined()
                 let fullPy = sessionPinyins.joined(separator: "'")
                 recordLearnedPhraseIfNeeded()
-                prevCompletedWord = fullWord
+                prevCompletedWord = completedText
                 prevCompletedPinyin = fullPy
                 prevCompletedTime = now
             } else {
-                // 单步选完：如果 6 秒内紧接着上一个短词（且合并后 2~6 字），也自动记住这个自由组合词！
+                completedText = cand.text
                 if !prevCompletedWord.isEmpty && (now - prevCompletedTime) <= 6.0 {
                     let combinedWord = prevCompletedWord + cand.text
                     let combinedPy = "\(prevCompletedPinyin)'\(cand.pinyin)"
@@ -580,6 +671,9 @@ public final class OPDT9PinyinEngine {
                 sessionPinyins.removeAll(keepingCapacity: true)
                 saveUserDataAsync()
             }
+            recentSentenceTail = String((recentSentenceTail + cand.text).suffix(6))
+            // 触发下一词连续联想（本地 0ms + 百度云端异步补全）
+            triggerFollowUpSuggestions(after: completedText)
         } else {
             let cutIdx = rawInput.index(rawInput.startIndex, offsetBy: consumed)
             var rest = String(rawInput[cutIdx...])
@@ -590,25 +684,29 @@ public final class OPDT9PinyinEngine {
             } else if cand.consumedLockedCount > 0 {
                 lockedParts.removeFirst(cand.consumedLockedCount)
             }
-            // 移除不再有效的单声母约束
             while let first = lockedParts.first, first.isInitialPrefix {
                 lockedParts.removeFirst()
             }
+            activeCloudResults.removeAll(keepingCapacity: true)
+            activeCloudQueryKey = ""
             saveUserDataAsync()
+            recomputeAndNotify(triggerCloud: true)
         }
-        recomputeAndNotify()
         return cand.text
     }
 
     public func commitRawPreedit() -> String? {
-        guard !rawInput.isEmpty else { return nil }
+        if rawInput.isEmpty {
+            clearFollowUpSuggestions()
+            return nil
+        }
         let text = currentResult.preedit.isEmpty ? rawInput : currentResult.preedit.replacingOccurrences(of: "'", with: "")
         clear()
         return text
     }
 
     public func makeSnapshot(from res: OPDT9QueryResult) -> OPDCandidateSnapshot {
-        guard res.isComposing else { return .empty }
+        guard res.isComposing || res.isShowingFollowUp else { return .empty }
         return OPDCandidateSnapshot(
             isComposing: true,
             isAsciiMode: false,
@@ -622,32 +720,401 @@ public final class OPDT9PinyinEngine {
         )
     }
 
-    // MARK: - 核心查询 V3：跨段自由选音节 + 单声母过滤 + 首字前排保底 + 自由组词
+    // MARK: - 联网云端拼音联想（Google.cn Input Tools + Beam Search 多假说）
 
-    private func recomputeAndNotify() {
-        generation &+= 1
-        if rawInput.isEmpty {
-            currentResult = .empty
-            onStateChanged?(.empty, .empty)
+    private func scheduleCloudQueryIfNeeded(fullLocked: [OPDT9LockedPart], activeInitialFilter: String?, remRaw: String) {
+        cloudDebounceWork?.cancel()
+        guard cloudEnabled && !suppressCloudForSecurity else { return }
+        let pureAll = rawInput.filter { $0 >= "2" && $0 <= "9" }
+        // 至少 3 位数字才发起云端整句联想（1-2 位本地已瞬时覆盖）
+        guard pureAll.count >= 3 else { return }
+
+        let queryKey = "\(rawInput)|\(lockedParts.map { $0.syllable + ($0.isInitialPrefix ? "*" : "") }.joined(separator: ","))"
+        if let cached = cloudCache[queryKey] {
+            if activeCloudQueryKey != queryKey || activeCloudResults.count != cached.count {
+                activeCloudQueryKey = queryKey
+                activeCloudResults = cached
+                recomputeAndNotify(triggerCloud: false)
+            }
             return
         }
-        let res = computeQuery()
-        currentResult = res
-        onStateChanged?(res, makeSnapshot(from: res))
+
+        // 用 Beam Search 生成当前输入最可能的 Top 3 拼音串（例如 92442662 -> zaihaoma / zaiganma / zaigaoma）
+        let hypotheses = generateTopPinyinHypotheses(
+            lockedPy: fullLocked.map(\.syllable),
+            remRaw: remRaw,
+            initialFilter: activeInitialFilter,
+            limit: 3
+        )
+        guard !hypotheses.isEmpty else { return }
+
+        cloudRequestSeq &+= 1
+        let mySeq = cloudRequestSeq
+        let capturedKey = queryKey
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.fetchGoogleCloudPinyin(hypotheses: hypotheses, queryKey: capturedKey, seq: mySeq)
+        }
+        cloudDebounceWork = work
+        // 75ms 极短防抖：连击时不发废请求，停顿瞬间 60ms 内返回云端整句！
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.075, execute: work)
     }
 
-    private func computeQuery() -> OPDT9QueryResult {
-        // 拆出：已完整锁定的音节 + 尾部可选单声母过滤 + 剩余未消耗数字串
-        var fullLocked: [OPDT9LockedPart] = []
-        var activeInitialFilter: String? = nil
-        for lp in lockedParts {
-            if lp.isInitialPrefix {
-                activeInitialFilter = lp.syllable
-            } else {
-                fullLocked.append(lp)
+    /// Beam Search 计算当前 T9 串的 Top-K 最可能完整拼音假说（微秒级）
+    private func generateTopPinyinHypotheses(lockedPy: [String], remRaw: String, initialFilter: String?, limit: Int) -> [String] {
+        let lockedStr = lockedPy.joined()
+        let chunks = remRaw.split(separator: "'").map(String.init)
+        if chunks.isEmpty {
+            return lockedStr.isEmpty ? [] : [lockedStr]
+        }
+
+        var beams: [(py: String, score: Int)] = [(lockedStr, 0)]
+        let beamWidth = 5
+
+        for (cIdx, chunk) in chunks.enumerated() {
+            let chars = Array(chunk)
+            let n = chars.count
+            if n == 0 || n > 24 { return [] }
+
+            // dp[pos] = 到达 pos 的 Top-K 拼音路径
+            var dp = Array(repeating: [(py: String, score: Int)](), count: n + 1)
+            dp[0] = beams
+
+            for i in 0..<n {
+                guard !dp[i].isEmpty else { continue }
+                let maxStep = min(6, n - i)
+                var anyMatched = false
+                for step in stride(from: maxStep, through: 1, by: -1) {
+                    let sub = String(chars[i..<(i + step)])
+                    guard let list = digitsToSyllables[sub] else { continue }
+                    let candidates: [(syllable: String, weight: Int)]
+                    if cIdx == 0 && i == 0, let initF = initialFilter {
+                        candidates = list.filter { $0.syllable.hasPrefix(initF) }
+                    } else {
+                        candidates = list
+                    }
+                    if candidates.isEmpty { continue }
+                    anyMatched = true
+                    // 每个音节位取最多 Top 3 候选音节参与束搜索（涵盖 ban/bao/cao/can 等！）
+                    for (rank, item) in candidates.prefix(3).enumerated() {
+                        let gain = step * 100_000 + min(item.weight / 250, 55_000) - 20_000 - rank * 8_000
+                        for prev in dp[i] {
+                            dp[i + step].append((prev.py + item.syllable, prev.score + gain))
+                        }
+                    }
+                }
+                // 尾段未输完前缀支持（例如 jintianti）
+                if !anyMatched || i + maxStep == n {
+                    let remSub = String(chars[i..<n])
+                    if remSub.count <= 5, let plist = prefixToSyllables[remSub] {
+                        let candidates = (cIdx == 0 && i == 0 && initialFilter != nil)
+                            ? plist.filter { $0.syllable.hasPrefix(initialFilter!) }
+                            : plist
+                        for item in candidates.prefix(2) {
+                            let shown = String(item.syllable.prefix(remSub.count))
+                            let gain = remSub.count * 25_000 - 35_000
+                            for prev in dp[i] {
+                                dp[n].append((prev.py + shown, prev.score + gain))
+                            }
+                        }
+                    }
+                }
+                // 兜底单声母推进（支持简拼如 zgm -> 在干吗）
+                if !anyMatched {
+                    let letters: [Character]
+                    if cIdx == 0 && i == 0, let initF = initialFilter, let first = initF.first {
+                        letters = [first]
+                    } else {
+                        letters = Array(Self.lettersForDigit(chars[i]).prefix(2))
+                    }
+                    for l in letters {
+                        for prev in dp[i] {
+                            dp[i + 1].append((prev.py + String(l), prev.score - 80_000))
+                        }
+                    }
+                }
+                // 剪枝后续状态
+                for nextPos in (i + 1)...min(n, i + maxStep) {
+                    if dp[nextPos].count > beamWidth {
+                        dp[nextPos].sort { $0.score > $1.score }
+                        dp[nextPos] = Array(dp[nextPos].prefix(beamWidth))
+                    }
+                }
+            }
+            beams = dp[n].sorted { $0.score > $1.score }
+            if beams.count > beamWidth {
+                beams = Array(beams.prefix(beamWidth))
             }
         }
 
+        var seen = Set<String>()
+        var out: [String] = []
+        for b in beams {
+            if !b.py.isEmpty && seen.insert(b.py).inserted {
+                out.append(b.py)
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+
+    private func fetchGoogleCloudPinyin(hypotheses: [String], queryKey: String, seq: UInt64) {
+        let session = self.cloudSession
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var collected: [OPDT9CloudItem] = []
+
+            await withTaskGroup(of: [OPDT9CloudItem].self) { group in
+                for (hIdx, py) in hypotheses.enumerated() {
+                    group.addTask {
+                        guard let enc = py.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                              let url = URL(string: "https://www.google.cn/inputtools/request?text=\(enc)&itc=zh-t-i0-pinyin&num=6&cp=0&cs=1&ie=utf-8&oe=utf-8&app=demopage") else {
+                            return []
+                        }
+                        do {
+                            let (data, resp) = try await session.data(from: url)
+                            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return [] }
+                            return Self.parseGoogleInputToolsJSON(data, queryPy: py, hypothesisRank: hIdx)
+                        } catch {
+                            return []
+                        }
+                    }
+                }
+                for await batch in group {
+                    collected.append(contentsOf: batch)
+                }
+            }
+
+            // 完整整句优先 + 排位优先去重
+            collected.sort { a, b in
+                let aFull = (a.matchedChars >= a.totalQueryChars)
+                let bFull = (b.matchedChars >= b.totalQueryChars)
+                if aFull != bFull { return aFull }
+                if a.matchedChars != b.matchedChars { return a.matchedChars > b.matchedChars }
+                return a.rank < b.rank
+            }
+            var seen = Set<String>()
+            var deduped: [OPDT9CloudItem] = []
+            for item in collected {
+                if seen.insert(item.text).inserted {
+                    deduped.append(item)
+                    if deduped.count >= 8 { break }
+                }
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.cloudCache.count > 400 {
+                    self.cloudCache.removeAll(keepingCapacity: true)
+                }
+                self.cloudCache[queryKey] = deduped
+                guard self.cloudRequestSeq == seq && !self.rawInput.isEmpty else { return }
+                let curKey = "\(self.rawInput)|\(self.lockedParts.map { $0.syllable + ($0.isInitialPrefix ? "*" : "") }.joined(separator: ","))"
+                guard curKey == queryKey else { return }
+                self.activeCloudQueryKey = queryKey
+                self.activeCloudResults = deduped
+                if !deduped.isEmpty {
+                    self.recomputeAndNotify(triggerCloud: false)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func parseGoogleInputToolsJSON(_ data: Data, queryPy: String, hypothesisRank: Int) -> [OPDT9CloudItem] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              root.count >= 2,
+              (root[0] as? String) == "SUCCESS",
+              let entries = root[1] as? [Any],
+              let first = entries.first as? [Any],
+              first.count >= 2,
+              let words = first[1] as? [String] else {
+            return []
+        }
+        let meta = (first.count >= 4) ? (first[3] as? [String: Any]) : nil
+        let annotations = meta?["annotation"] as? [String] ?? []
+        let matchedLens = meta?["matched_length"] as? [Int] ?? []
+
+        var out: [OPDT9CloudItem] = []
+        for (i, w) in words.enumerated() {
+            // 只收包含汉字的合法中文候选（至少 2 字，单字本地词库更准）
+            guard w.count >= 2 && w.unicodeScalars.allSatisfy({ $0.value >= 0x4E00 && $0.value <= 0x9FFF }) else { continue }
+            let ann = (i < annotations.count) ? annotations[i].replacingOccurrences(of: " ", with: "'") : queryPy
+            let mLen = (i < matchedLens.count) ? matchedLens[i] : queryPy.count
+            // 过滤掉只匹配了极短前缀的碎词
+            if mLen < min(queryPy.count, 4) { continue }
+            out.append(OPDT9CloudItem(
+                text: w,
+                pinyin: ann,
+                matchedChars: mLen,
+                totalQueryChars: queryPy.count,
+                rank: hypothesisRank * 10 + i
+            ))
+        }
+        return out
+    }
+
+    // MARK: - 选词后「下一词连续云联想」（本地 0ms + 百度 sugrec 云端补全）
+
+    private func triggerFollowUpSuggestions(after committedWord: String) {
+        followUpRequestSeq &+= 1
+        let mySeq = followUpRequestSeq
+
+        // 1. 先 0ms 填充本地高频口语接续词
+        var local: [String] = []
+        if let list = Self.localFollowUps[committedWord] {
+            local = list
+        } else if let lastChar = committedWord.last, let list = Self.localFollowUps[String(lastChar)] {
+            local = Array(list.prefix(6))
+        }
+        // 也从用户自造词里找以 committedWord 开头的高频后续片段！
+        for up in userPhrases.values {
+            if up.word.hasPrefix(committedWord) && up.word.count > committedWord.count {
+                let tail = String(up.word.dropFirst(committedWord.count))
+                if !tail.isEmpty && !local.contains(tail) {
+                    local.insert(tail, at: 0)
+                }
+            }
+        }
+        followUpWords = Array(local.prefix(12))
+        recomputeAndNotify(triggerCloud: false)
+
+        // 2. 异步拉取百度 sugrec 云端日常短语后续预测（不阻塞、密码框禁用）
+        guard cloudEnabled && !suppressCloudForSecurity else { return }
+        let queryContext = recentSentenceTail.count >= 2 ? recentSentenceTail : committedWord
+        guard queryContext.count >= 1 && queryContext.count <= 8 else { return }
+
+        if let cached = cloudFollowUpCache[queryContext] {
+            mergeFollowUpCloudWords(cached, seq: mySeq)
+            return
+        }
+
+        let session = self.cloudSession
+        Task.detached(priority: .utility) { [weak self] in
+            guard let enc = queryContext.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: "https://www.baidu.com/sugrec?prod=pc&wd=\(enc)") else {
+                return
+            }
+            do {
+                let (data, resp) = try await session.data(from: url)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+                let suffixes = Self.parseBaiduFollowUpJSON(data, prefix: queryContext)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if self.cloudFollowUpCache.count > 256 {
+                        self.cloudFollowUpCache.removeAll(keepingCapacity: true)
+                    }
+                    self.cloudFollowUpCache[queryContext] = suffixes
+                    self.mergeFollowUpCloudWords(suffixes, seq: mySeq)
+                }
+            } catch {
+                // 静默忽略网络超时
+            }
+        }
+    }
+
+    private func mergeFollowUpCloudWords(_ cloudSuffixes: [String], seq: UInt64) {
+        guard followUpRequestSeq == seq && rawInput.isEmpty && !cloudSuffixes.isEmpty else { return }
+        var merged = followUpWords
+        var seen = Set(merged)
+        for s in cloudSuffixes {
+            if seen.insert(s).inserted {
+                merged.append(s)
+            }
+        }
+        followUpWords = Array(merged.prefix(14))
+        recomputeAndNotify(triggerCloud: false)
+    }
+
+    private nonisolated static func parseBaiduFollowUpJSON(_ data: Data, prefix: String) -> [String] {
+        let noiseKeywords = [
+            "英语", "英文", "翻译", "怎么说", "韩语", "日语", "粤语", "歌词", "电影", "视频",
+            "官网", "登录", "入口", "完整版", "免费", "高清", "百度", "小说", "下载", "观看",
+            "是什么意思", "下一句", "高情商", "幽默", "怎么回复", "回复", "表情包", "图片",
+            "拼音", "造句", "组词", "近义词", "反义词", "票房", "演员", "结局", "剧情", "在线"
+        ]
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["g"] as? [[String: Any]] else {
+            return []
+        }
+        var out: [String] = []
+        var seen = Set<String>()
+        for item in list {
+            guard let q = item["q"] as? String, q.hasPrefix(prefix), q.count > prefix.count else { continue }
+            // 过滤搜索垃圾词
+            if noiseKeywords.contains(where: { q.contains($0) }) { continue }
+            let tail = String(q.dropFirst(prefix.count))
+            // 只取纯净的 1~5 个连续汉字作为自然口语后续词
+            var clean = ""
+            for scalar in tail.unicodeScalars {
+                if scalar.value >= 0x4E00 && scalar.value <= 0x9FFF {
+                    clean.unicodeScalars.append(scalar)
+                    if clean.count >= 5 { break }
+                } else {
+                    break
+                }
+            }
+            if clean.count >= 1 && clean.count <= 5 && seen.insert(clean).inserted {
+                out.append(clean)
+                if out.count >= 8 { break }
+            }
+        }
+        return out
+    }
+
+    // MARK: - 核心查询 V4：本地 + 云端整句融合 + 跨段自由音节 + 首字保底
+
+    private func recomputeAndNotify(triggerCloud: Bool = false) {
+        generation &+= 1
+        if rawInput.isEmpty {
+            if !followUpWords.isEmpty {
+                let cands = followUpWords.enumerated().map { idx, w in
+                    OPDT9Candidate(
+                        text: w,
+                        pinyin: "",
+                        consumedRawCount: 0,
+                        consumedLockedCount: 0,
+                        score: 1000 - idx,
+                        isFollowUp: true,
+                        isCloud: true
+                    )
+                }
+                let res = OPDT9QueryResult(
+                    preedit: "联想",
+                    candidates: cands,
+                    syllables: [],
+                    isComposing: false,
+                    isShowingFollowUp: true
+                )
+                currentResult = res
+                onStateChanged?(res, makeSnapshot(from: res))
+            } else {
+                currentResult = .empty
+                onStateChanged?(.empty, .empty)
+            }
+            return
+        }
+
+        var fullLocked: [OPDT9LockedPart] = []
+        var activeInitialFilter: String? = nil
+        for lp in lockedParts {
+            if lp.isInitialPrefix { activeInitialFilter = lp.syllable }
+            else { fullLocked.append(lp) }
+        }
+        let lockedTotal = fullLocked.reduce(0) { $0 + $1.rawLen }
+        let remStart = rawInput.index(rawInput.startIndex, offsetBy: min(lockedTotal, rawInput.count))
+        var remRaw = String(rawInput[remStart...])
+        while remRaw.first == "'" { remRaw.removeFirst() }
+
+        let res = computeQuery(fullLocked: fullLocked, activeInitialFilter: activeInitialFilter)
+        currentResult = res
+        onStateChanged?(res, makeSnapshot(from: res))
+
+        if triggerCloud {
+            scheduleCloudQueryIfNeeded(fullLocked: fullLocked, activeInitialFilter: activeInitialFilter, remRaw: remRaw)
+        }
+    }
+
+    private func computeQuery(fullLocked: [OPDT9LockedPart], activeInitialFilter: String?) -> OPDT9QueryResult {
         let lockedTotal = fullLocked.reduce(0) { $0 + $1.rawLen }
         let remStart = rawInput.index(rawInput.startIndex, offsetBy: min(lockedTotal, rawInput.count))
         var remRaw = String(rawInput[remStart...])
@@ -662,12 +1129,10 @@ public final class OPDT9PinyinEngine {
         let remPureDigits = remRaw.filter { $0 >= "2" && $0 <= "9" }
         let firstChunk = String(remRaw.prefix { $0 != "'" })
 
-        // 1. 先计算默认 DP 分词，知道首段长度和剩余第二段（用于生成跨段音节快捷选项！）
         let segmented = segmentPinyin(remRaw, initialFilter: activeInitialFilter)
 
-        // 2. 构建左侧拼音音节栏（超自由：本段音节 + 跨段下一音节 ·ban/·bao/·cao + 单声母 ·b/·c！）
+        // 1. 左侧拼音音节栏（本段音节 + 跨段快捷音节 ·ban/·bao/·cao + 单声母 ·b…/·c…）
         var sylOptions: [OPDT9SyllableOption] = []
-        // 2a. 已锁定的最后一项（点击即可撤销）
         if let lastAny = lockedParts.last {
             sylOptions.append(OPDT9SyllableOption(
                 displayLabel: lastAny.isInitialPrefix ? "\(lastAny.syllable)…" : lastAny.syllable,
@@ -681,7 +1146,6 @@ public final class OPDT9PinyinEngine {
             ))
         }
 
-        // 2b. 当前未锁定首段的所有合法完整音节
         if !firstChunk.isEmpty {
             var seenSyl = Set<String>()
             var curSegOpts: [OPDT9SyllableOption] = []
@@ -710,9 +1174,6 @@ public final class OPDT9PinyinEngine {
             }
             curSegOpts.sort { $0.weight > $1.weight }
 
-            // 如果本段只有 1~2 个高频音节且后面还有未切分的第二段数字（例如 96226 = wo + 226），
-            // 直接把第二段的全部合法音节（如 ·ban, ·bao, ·cao, ·can）和首字母（如 ·b, ·c）也摆到左侧栏！
-            // 用户不用先锁 wo，直接一眼就能看到并点击 ·bao / ·ban / ·b / ·cao！
             var nextSegOpts: [OPDT9SyllableOption] = []
             if activeInitialFilter == nil,
                let firstLen = segmented.firstSyllableLen,
@@ -742,7 +1203,6 @@ public final class OPDT9PinyinEngine {
                     }
                 }
                 nextSegOpts.sort { $0.weight > $1.weight }
-                // 再补上第二段首键对应的单声母快捷筛选（例如 2 -> ·b / ·c / ·a），满足用户直接按声母 b 筛词！
                 if let secFirstDigit = secondChunk.first {
                     for l in Self.lettersForDigit(secFirstDigit) {
                         let s = String(l)
@@ -762,8 +1222,6 @@ public final class OPDT9PinyinEngine {
                 }
             }
 
-            // 组合左侧栏：仅保留本段主流高频音节（权重 >= 首选 1/8，防止 yo 等冷门音节霸占前 4 格），
-            // 紧跟着直接展示第二段全部主流音节（如 96226 直接首屏露出 wo / ·ban / ·bao / ·cao / ·can / ·b…），再补本段其余音节！
             if !nextSegOpts.isEmpty {
                 let topW = curSegOpts.first?.weight ?? 0
                 let mainCur = curSegOpts.filter { $0.weight >= max(1, topW / 8) }
@@ -773,7 +1231,6 @@ public final class OPDT9PinyinEngine {
                 sylOptions.append(contentsOf: minorCur.prefix(4))
             } else {
                 sylOptions.append(contentsOf: curSegOpts.prefix(10))
-                // 补上本段首键的单声母筛选（例如 226 没锁时也能点 b… / c… / a… 直接按声母过滤！）
                 if activeInitialFilter == nil, let firstDigit = firstChunk.first {
                     for l in Self.lettersForDigit(firstDigit) {
                         let s = String(l)
@@ -797,7 +1254,7 @@ public final class OPDT9PinyinEngine {
             }
         }
 
-        // 3. 多路候选词召回
+        // 2. 多路候选召回（云端整句 + 本地词库 + Viterbi + 前缀 + 简拼 + 单字）
         var cands: [OPDT9Candidate] = []
         var seenWords = Set<String>()
 
@@ -816,23 +1273,45 @@ public final class OPDT9PinyinEngine {
             return true
         }
 
-        func addCand(text: String, py: String, consumedRaw: Int, consumedLocked: Int, baseScore: Int) {
+        func addCand(text: String, py: String, consumedRaw: Int, consumedLocked: Int, baseScore: Int, isCloud: Bool = false) {
             guard seenWords.insert(text).inserted else { return }
             let ukey = "\(py)|\(text)"
-            let phraseBoost = (userPhrases[ukey]?.count ?? 0) * 900_000
+            let phraseBoost = (userPhrases[ukey]?.count ?? 0) * 1_100_000
             let freqBoost = (userFreq[ukey] ?? 0) * 700_000
             cands.append(OPDT9Candidate(
                 text: text,
                 pinyin: py,
                 consumedRawCount: consumedRaw,
                 consumedLockedCount: consumedLocked,
-                score: baseScore + phraseBoost + freqBoost
+                score: baseScore + phraseBoost + freqBoost,
+                isFollowUp: false,
+                isCloud: isCloud
             ))
+        }
+
+        // 2a. 联网云端整句候选优先注入（若当前输入匹配云端缓存结果）
+        let curCloudKey = "\(rawInput)|\(lockedParts.map { $0.syllable + ($0.isInitialPrefix ? "*" : "") }.joined(separator: ","))"
+        if activeCloudQueryKey == curCloudKey && !activeCloudResults.isEmpty {
+            for (idx, item) in activeCloudResults.enumerated() {
+                guard matchesConstraints(item.pinyin) else { continue }
+                let isFull = (item.matchedChars >= item.totalQueryChars)
+                // 完整云端整句（如「今天天气怎么样」「我不知道怎么办」「在干吗」）给予顶级权重！
+                let cloudScore = isFull ? (2_400_000 - idx * 85_000) : (1_450_000 - idx * 60_000)
+                let consumeLen = isFull ? rawInput.count : min(item.matchedChars, rawInput.count)
+                addCand(
+                    text: item.text,
+                    py: item.pinyin,
+                    consumedRaw: consumeLen,
+                    consumedLocked: isFull ? lockedParts.count : 0,
+                    baseScore: cloudScore,
+                    isCloud: true
+                )
+            }
         }
 
         let hasManualSep = remRaw.contains("'")
 
-        // 3a. 全长精确匹配（含用户自学习词句 + 多拼音路径多样性保底！）
+        // 2b. 本地全长精确匹配（含用户自造词 + 多拼音路径多样性保底）
         if !pureAllDigits.isEmpty, let exactList = exactMap[pureAllDigits] {
             var perPinyinCount: [String: Int] = [:]
             for e in exactList {
@@ -841,7 +1320,7 @@ public final class OPDT9PinyinEngine {
                 let pc = perPinyinCount[e.pinyin, default: 0]
                 perPinyinCount[e.pinyin] = pc + 1
                 let diversityBonus = (pc < 3) ? (220_000 - pc * 45_000) : 0
-                let base = e.isSingle ? 680_000 : 1_600_000
+                let base = e.isSingle ? 680_000 : 1_650_000
                 addCand(
                     text: e.word,
                     py: e.pinyin,
@@ -852,7 +1331,7 @@ public final class OPDT9PinyinEngine {
             }
         }
 
-        // 3b. Viterbi 自由拼词（支持：未命中词库的任意生造词、锁定多音节/声母后的自由组合！）
+        // 2c. Viterbi 自由拼词
         if (lockedPrefixPy.count + segmented.syllables.count) >= 2 {
             let viterbiResults = viterbiCompose(lockedPy: lockedPrefixPy, remRaw: remRaw, initialFilter: activeInitialFilter)
             for (idx, vr) in viterbiResults.enumerated() {
@@ -866,7 +1345,7 @@ public final class OPDT9PinyinEngine {
             }
         }
 
-        // 3c. 长串前缀多字词匹配
+        // 2d. 长串前缀多字词匹配
         if pureAllDigits.count >= 3 && activeInitialFilter == nil {
             let prefixes = rawPrefixesWithDigits(rawInput)
             for idx in stride(from: prefixes.count - 2, through: 0, by: -1) {
@@ -889,12 +1368,12 @@ public final class OPDT9PinyinEngine {
                         addedHere += 1
                         if addedHere >= 5 { break }
                     }
-                    if addedHere > 0 && cands.count >= 24 { break }
+                    if addedHere > 0 && cands.count >= 26 { break }
                 }
             }
         }
 
-        // 3d. 简拼高频词组召回
+        // 2e. 简拼高频词组召回
         if lockedPrefixPy.isEmpty && activeInitialFilter == nil && !hasManualSep && pureAllDigits.count >= 2 && pureAllDigits.count <= 4 {
             if let abbrList = abbrMap[pureAllDigits] {
                 for (i, e) in abbrList.prefix(10).enumerated() {
@@ -910,7 +1389,7 @@ public final class OPDT9PinyinEngine {
             }
         }
 
-        // 3e. 首段/单字召回（记录前 2 个最高频首字用于前排保底，方便用户随时点首字自由组词！）
+        // 2f. 首段/单字召回（含首字前排保底）
         var promotedLeadSingles: [OPDT9Candidate] = []
         if !fullLocked.isEmpty {
             let firstL = fullLocked[0]
@@ -918,7 +1397,10 @@ public final class OPDT9PinyinEngine {
                 for (i, (w, f)) in list.prefix(32).enumerated() {
                     let sc = (remPureDigits.isEmpty && fullLocked.count == 1 ? 950_000 : 380_000) + min(f, 2_000_000) / 3
                     if i < 2 && !seenWords.contains(w) && !remPureDigits.isEmpty {
-                        promotedLeadSingles.append(OPDT9Candidate(text: w, pinyin: firstL.syllable, consumedRawCount: firstL.rawLen, consumedLockedCount: 1, score: sc))
+                        promotedLeadSingles.append(OPDT9Candidate(
+                            text: w, pinyin: firstL.syllable, consumedRawCount: firstL.rawLen,
+                            consumedLockedCount: 1, score: sc, isFollowUp: false, isCloud: false
+                        ))
                     }
                     addCand(text: w, py: firstL.syllable, consumedRaw: firstL.rawLen, consumedLocked: 1, baseScore: sc)
                 }
@@ -952,7 +1434,10 @@ public final class OPDT9PinyinEngine {
                                 let fairBonus = (cIdx < 4) ? (100_000 - sIdx * 8_000) : 0
                                 let sc = 280_000 + fairBonus + min(f, 2_000_000) / 4
                                 if sIdx == 0 && cIdx < 2 && bestFirst < firstChunk.count && !seenWords.contains(w) {
-                                    promotedLeadSingles.append(OPDT9Candidate(text: w, pinyin: syl, consumedRawCount: consumeLen, consumedLockedCount: 0, score: sc))
+                                    promotedLeadSingles.append(OPDT9Candidate(
+                                        text: w, pinyin: syl, consumedRawCount: consumeLen,
+                                        consumedLockedCount: 0, score: sc, isFollowUp: false, isCloud: false
+                                    ))
                                 }
                                 addCand(text: w, py: syl, consumedRaw: consumeLen, consumedLocked: 0, baseScore: sc)
                             }
@@ -974,8 +1459,6 @@ public final class OPDT9PinyinEngine {
 
         cands.sort { $0.score > $1.score }
 
-        // 4. 前排自由组词保底：当用户输入多段串（如 96226），若前 5 位全是整词，把最高频首字（如「我」）提至第 4 位，
-        //    让用户一眼就能点「我」后自由接续后半段 226 (ban/bao/cao/can)！
         if !promotedLeadSingles.isEmpty && cands.count >= 5 {
             let lead = promotedLeadSingles[0]
             let alreadyInTop5 = cands.prefix(5).contains { $0.text == lead.text }
@@ -989,7 +1472,6 @@ public final class OPDT9PinyinEngine {
             cands = Array(cands.prefix(64))
         }
 
-        // 5. 智能 preedit 同步
         var fallbackParts = lockedPrefixPy
         if let initF = activeInitialFilter, segmented.syllables.isEmpty {
             fallbackParts.append(initF)
@@ -1007,11 +1489,11 @@ public final class OPDT9PinyinEngine {
             preedit: preedit,
             candidates: cands,
             syllables: sylOptions,
-            isComposing: true
+            isComposing: true,
+            isShowingFollowUp: false
         )
     }
 
-    /// 自由拼词 Viterbi：支持锁定音节 + 单声母过滤 + 未锁定数字串的任意多路径组合
     private func viterbiCompose(lockedPy: [String], remRaw: String, initialFilter: String?) -> [(text: String, pinyin: String, score: Int)] {
         var results: [(String, String, Int)] = []
 
@@ -1027,7 +1509,6 @@ public final class OPDT9PinyinEngine {
         }
 
         let remPure = remRaw.filter { $0 >= "2" && $0 <= "9" }
-        // 情况 A：全部锁定（如锁定 wo + bao），自动给出多种高频自由二字组合（我保/我报/我包/我宝/我抱/卧包…）
         if remPure.isEmpty {
             if lockedPy.count == 2,
                let l0 = pinyinToSingles[lockedPy[0]],
@@ -1048,8 +1529,6 @@ public final class OPDT9PinyinEngine {
             return []
         }
 
-        // 情况 B：锁定了 1 个音节 + 剩余恰好是 1 个合法音节串（例如锁 wo + 剩 226 + 可选声母 b）：
-        // 为每个符合声母约束的合法第二音节生成最常用自由组合（如 我办/我保/我包/我宝/我草/我参）！
         if lockedPy.count == 1,
            !remRaw.contains("'"),
            let sylList = digitsToSyllables[remPure],
@@ -1075,7 +1554,6 @@ public final class OPDT9PinyinEngine {
             }
         }
 
-        // 情况 C：一般多段长句 DP 拼接
         let chunks = remRaw.split(separator: "'").map(String.init)
         var builtText = lockedWord
         var builtPy = lockedPy

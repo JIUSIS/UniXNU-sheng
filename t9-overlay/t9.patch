@@ -31,18 +31,19 @@ index e6bdcc1..868d053 100755
  sign(bin_dir / 'sheng-hid-probe', 'org.unixnu.sheng.tabletui.hidprobe')
  
 diff --git a/tools/tablet-ui/App/main.swift b/tools/tablet-ui/App/main.swift
-index 05f953e..2ddbd84 100644
+index 05f953e..72d0d6f 100644
 --- a/tools/tablet-ui/App/main.swift
 +++ b/tools/tablet-ui/App/main.swift
-@@ -30,6 +30,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -30,6 +30,8 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          // Sensible first-run defaults for sheng Route A.
          UserDefaults.standard.register(defaults: [
              "KbdShowEdgeCapsule": true,            // small on-screen capsule to summon keyboard with one tap
 +            "KbdT9ModeEnabled": true,              // 默认开启中文九宫格键盘，可一键切换 26 键
++            "KbdT9CloudEnabled": true,             // 默认开启九键联网云联想（整句 + 下词预测）
              "KbdSilenceOnExternalKeyboard": true,  // auto-hide when WN8030 cover keyboard is attached
              "KbdAutoPopupEnabled": false,          // AX auto-popup intentionally off for minimal footprint
              "KbdDoubleTapToShowEnabled": false,
-@@ -165,7 +166,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -165,7 +167,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          menu.addItem(backendMenuItem)
  
          if bridge.usingCGEventBackend && !bridge.accessibilityTrusted {
@@ -51,7 +52,7 @@ index 05f953e..2ddbd84 100644
              tcc.target = self
              menu.addItem(tcc)
          }
-@@ -188,6 +189,11 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -188,6 +190,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          capsule.state = kbd.showEdgeCapsule ? .on : .off
          menu.addItem(capsule)
  
@@ -60,10 +61,15 @@ index 05f953e..2ddbd84 100644
 +        t9Item.state = kbd.isT9Mode ? .on : .off
 +        menu.addItem(t9Item)
 +
++        let t9CloudItem = NSMenuItem(title: "九键联网云联想（整句+下词预测）", action: #selector(toggleT9Cloud), keyEquivalent: "")
++        t9CloudItem.target = self
++        t9CloudItem.state = kbd.t9CloudEnabled ? .on : .off
++        menu.addItem(t9CloudItem)
++
          let dock = NSMenuItem(title: "键盘布局：底部 Dock", action: #selector(useDockMode), keyEquivalent: "")
          dock.target = self
          dock.state = (kbd.presentationMode == .docked) ? .on : .off
-@@ -278,7 +284,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -278,7 +290,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
      }
  
      @objc private func openAccessibilitySettings() {
@@ -72,12 +78,16 @@ index 05f953e..2ddbd84 100644
              NSWorkspace.shared.open(url)
          }
      }
-@@ -305,6 +311,10 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@@ -305,6 +317,14 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
          kbd.showEdgeCapsule.toggle()
      }
  
 +    @objc private func toggleT9Mode() {
 +        kbd.isT9Mode.toggle()
++    }
++
++    @objc private func toggleT9Cloud() {
++        kbd.t9CloudEnabled.toggle()
 +    }
 +
      @objc private func useDockMode() { kbd.presentationMode = .docked }
@@ -142,7 +152,7 @@ index dc04a47..bf42108 100644
                  items.append(OPDTopBarItem(
                      id: "tb_redo",
 diff --git a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
-index 752b76b..13a5542 100644
+index 752b76b..b18ac3e 100644
 --- a/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 +++ b/tools/tablet-ui/Keyboard/OPDKeyboardPanel.swift
 @@ -599,13 +599,18 @@ private struct OPDComboDeckPopoverView: View {
@@ -164,7 +174,7 @@ index 752b76b..13a5542 100644
              menuRow(icon: "rectangle.bottomhalf.inset.filled", title: "停靠底部全宽", selected: currentMode == .docked) {
                  onChoose(.docked)
              }
-@@ -978,9 +983,10 @@ final class OPDPrecisionLongPressAssist {
+@@ -978,9 +983,11 @@ final class OPDPrecisionLongPressAssist {
  // -----------------------------------------------------------------------------
  @available(macOS 26.0, *)
  @MainActor
@@ -173,10 +183,11 @@ index 752b76b..13a5542 100644
      private static let prefKeyTheme       = "KbdThemeMode"
      private static let prefKeyFloat       = "KbdFloatingMode"
 +    private static let prefKeyT9Mode      = "KbdT9ModeEnabled"
++    private static let prefKeyT9Cloud     = "KbdT9CloudEnabled"
      private static let prefKeyLandscape   = "KbdLandscapeLayoutStyle"
      private static let prefKeyCapsule     = "KbdShowEdgeCapsule"
      private static let prefKeyAutoPopup   = "KbdAutoPopupEnabled"
-@@ -1001,6 +1007,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1001,6 +1008,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              let floating = (presentationMode == .floating)
              keyView.isCompactFloating = floating
              keyView.isSplitLayout = (presentationMode == .split)
@@ -184,7 +195,7 @@ index 752b76b..13a5542 100644
              topBarView.isFloating = floating
              candidateGridView.isFloating = floating
              updateBackdrop()
-@@ -1010,6 +1017,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1010,6 +1018,30 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              }
          }
      }
@@ -206,10 +217,16 @@ index 752b76b..13a5542 100644
 +            }
 +        }
 +    }
++    @Published var t9CloudEnabled: Bool = true {
++        didSet {
++            UserDefaults.standard.set(t9CloudEnabled, forKey: Self.prefKeyT9Cloud)
++            t9Engine.cloudEnabled = t9CloudEnabled
++        }
++    }
      @Published var landscapeLayoutStyle: OPDLandscapeLayoutStyle = .comfort {
          didSet {
              UserDefaults.standard.set(landscapeLayoutStyle.rawValue, forKey: Self.prefKeyLandscape)
-@@ -1096,6 +1121,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1096,6 +1128,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      private let backdropView: OPDKeyboardBackdropView
      private let topBarView: OPDTopBarView
      private let keyView: OPDMultiTouchKeyView
@@ -218,11 +235,11 @@ index 752b76b..13a5542 100644
      private let candidateGridView: OPDCandidateGridView
      private let calloutPanel: OPDNonActivatingPanel
      private let calloutOverlay: OPDKeyCalloutOverlayView
-@@ -1133,6 +1160,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1133,6 +1167,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      /// Clears active Rime composition & candidate bar when the user taps outside the keyboard
      /// panel (e.g. blank area inside TextEdit) without changing the focused AXTextArea.
      func clearCompositionOnExternalTap() {
-+        if isT9Mode && t9Engine.isComposing {
++        if isT9Mode && t9Engine.hasActiveCandidates {
 +            t9Engine.clear()
 +            setCandidateGridExpanded(false)
 +            return
@@ -230,7 +247,7 @@ index 752b76b..13a5542 100644
          guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
          imeIPC?.send(.clearComposition)
          handleCandidateSnapshot(.empty)
-@@ -1169,6 +1201,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1169,6 +1208,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
          topBarView = OPDTopBarView(frame: .zero)
          keyView = OPDMultiTouchKeyView(frame: initRect)
@@ -238,7 +255,7 @@ index 752b76b..13a5542 100644
          candidateGridView = OPDCandidateGridView(frame: .zero)
          candidateGridView.isHidden = true
  
-@@ -1181,6 +1214,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1181,6 +1221,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          container.addSubview(backdropView)
          container.addSubview(topBarView)
          container.addSubview(keyView)
@@ -246,7 +263,7 @@ index 752b76b..13a5542 100644
          container.addSubview(candidateGridView)
          panel.contentView = container
  
-@@ -1214,14 +1248,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1214,14 +1255,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          keyView.keySoundEnabled = keySoundEnabled
          keyView.quickPathEnabled = quickPathEnabled
          keyView.enableDynamicHitBias = dynamicHitBiasEnabled
@@ -271,7 +288,7 @@ index 752b76b..13a5542 100644
      private func topBarHeight(floating: Bool) -> CGFloat {
          floating ? 38.0 : 44.0
      }
-@@ -1237,6 +1281,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1237,6 +1288,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          backdropView.frame = NSRect(origin: .zero, size: size)
          topBarView.frame = NSRect(x: inset, y: inset + kvH, width: innerW, height: tbH)
          keyView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
@@ -279,7 +296,7 @@ index 752b76b..13a5542 100644
          candidateGridView.frame = NSRect(x: inset, y: inset, width: innerW, height: kvH)
      }
  
-@@ -1257,6 +1302,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1257,6 +1309,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func start() {
@@ -294,7 +311,7 @@ index 752b76b..13a5542 100644
          quickType.onCandidatesUpdated = { [weak self] cands in
              guard let self else { return }
              self.topBarView.quickTypeCandidates = (self.isVisible && !self.inputSources.isChineseActive) ? cands : []
-@@ -1454,6 +1507,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1454,6 +1514,17 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if ud.object(forKey: Self.prefKeyFloat) != nil {
              presentationMode = OPDKeyboardPresentationMode(rawValue: ud.integer(forKey: Self.prefKeyFloat)) ?? .docked
          }
@@ -303,10 +320,16 @@ index 752b76b..13a5542 100644
 +        } else {
 +            isT9Mode = true
 +        }
++        if ud.object(forKey: Self.prefKeyT9Cloud) != nil {
++            t9CloudEnabled = ud.bool(forKey: Self.prefKeyT9Cloud)
++        } else {
++            t9CloudEnabled = true
++        }
++        t9Engine.cloudEnabled = t9CloudEnabled
          if ud.object(forKey: Self.prefKeyLandscape) != nil {
              landscapeLayoutStyle = OPDLandscapeLayoutStyle(rawValue: ud.integer(forKey: Self.prefKeyLandscape)) ?? .comfort
          }
-@@ -1499,6 +1557,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1499,6 +1570,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          case "docked":      presentationMode = .docked
          case "floating":    presentationMode = .floating
          case "split":       presentationMode = .split
@@ -316,7 +339,7 @@ index 752b76b..13a5542 100644
          case "landscape:comfort": landscapeLayoutStyle = .comfort
          case "landscape:pro":     landscapeLayoutStyle = .pro
          case "theme:auto":  themeMode = .system
-@@ -1567,6 +1628,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1567,6 +1641,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                  "visible": isVisible,
                  "trusted": AXIsProcessTrusted(),
                  "mode": presentationMode.rawValue,
@@ -326,7 +349,7 @@ index 752b76b..13a5542 100644
                  "landscapeStyle": landscapeLayoutStyle.rawValue,
                  "isPortrait": keyView.isPortrait,
                  "ctx": keyView.inputContextKind.rawValue,
-@@ -1706,7 +1770,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1706,7 +1783,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          // Floating mode: automatically place the floating keyboard in an unobstructed quadrant
          // without moving or resizing the active application window.
          if presentationMode == .floating && !ff.isEmpty {
@@ -337,7 +360,7 @@ index 752b76b..13a5542 100644
              floatingOrigin = OPDViewportAvoidancePlanner.planFloatingOrigin(
                  focusedFrame: ff,
                  floatingSize: floatSize,
-@@ -1834,6 +1900,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1834,6 +1913,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.orderOut(nil)
          keyboardViewDidHideVariants()
          keyView.resetAllInputState(sendClear: true)
@@ -347,7 +370,7 @@ index 752b76b..13a5542 100644
          quickType.clear()
          setCandidateGridExpanded(false)
          imeIPC?.send(.clearComposition)
-@@ -1899,8 +1968,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1899,8 +1981,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let vf = scr?.visibleFrame ?? sf
  
          if presentationMode == .floating {
@@ -358,7 +381,7 @@ index 752b76b..13a5542 100644
              var origin = floatingOrigin ?? NSPoint(
                  x: vf.maxX - w - 16,
                  y: vf.minY + 18
-@@ -1909,6 +1978,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1909,6 +1991,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              origin.y = min(max(origin.y, sf.minY + 6), vf.maxY - h - 6)
              floatingOrigin = origin
              return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
@@ -375,7 +398,7 @@ index 752b76b..13a5542 100644
          } else if presentationMode == .split {
              // Split Thumb Keyboard (iPadOS style): full-width frame with 22% transparent trackpad center gap
              let marginX: CGFloat = 6
-@@ -1969,7 +2048,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -1969,7 +2061,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          let scr = opdBuiltinNSScreen(displayID: resolvedId)
          let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
          let rot = Int32(CGDisplayRotation(resolvedId).rounded())
@@ -384,7 +407,7 @@ index 752b76b..13a5542 100644
              // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
              let wingW = round(targetFrame.width * 0.405)
              let leftRect = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: wingW, height: targetFrame.height)
-@@ -2001,6 +2080,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2001,6 +2093,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          calloutPanel.appearance = appAppearance
          calloutOverlay.setDark(effectiveDark)
          keyView.isDarkAppearance = effectiveDark
@@ -392,7 +415,7 @@ index 752b76b..13a5542 100644
          topBarView.isDarkAppearance = effectiveDark
          candidateGridView.isDarkAppearance = effectiveDark
          updateBackdrop()
-@@ -2009,7 +2089,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2009,7 +2102,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
  
      private func updateBackdrop() {
          let radius: CGFloat = (presentationMode == .floating) ? 22 : 20
@@ -401,7 +424,7 @@ index 752b76b..13a5542 100644
          let floating = (presentationMode == .floating)
          guard lastBackdropDark != effectiveDark || lastBackdropFloating != floating || lastBackdropRadius != radius || lastBackdropSplit != split else { return }
          lastBackdropDark = effectiveDark
-@@ -2060,17 +2140,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2060,17 +2153,22 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      func keyboardViewDidRequestModeMenu(anchorRectInScreen: NSRect) {
          let view = OPDDockFloatMenuView(
              currentMode: presentationMode,
@@ -425,7 +448,15 @@ index 752b76b..13a5542 100644
      }
  
      func keyboardViewDidRequestEmoji() {
-@@ -2206,8 +2291,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2163,6 +2261,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+         let effectiveKind: OPDInputContextKind = inputSources.isSecureEventInputEnabled ? .password : kind
+         keyView.inputContextKind = effectiveKind
+         topBarView.contextKind = effectiveKind
++        t9Engine.suppressCloudForSecurity = (effectiveKind == .password) || inputSources.isSecureEventInputEnabled
+         if effectiveKind == .password || effectiveKind == .terminal || effectiveKind == .url {
+             quickType.clear()
+             topBarView.quickTypeCandidates = []
+@@ -2206,8 +2305,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
          if expanded {
              candidateGridView.candidateState = topBarView.candidateState
          }
@@ -435,7 +466,7 @@ index 752b76b..13a5542 100644
      }
  
      // MARK: - OPDTopBarDelegate
-@@ -2237,6 +2321,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2237,6 +2335,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
              let partialCount = quickType.currentPartialWord.count
              keyView.replaceTrailingPartialWord(charsToDelete: partialCount, with: text)
              quickType.clear()
@@ -444,11 +475,11 @@ index 752b76b..13a5542 100644
          case .openMoreMenu:
              keyboardViewDidRequestComboDeck(anchorRectInScreen: anchorRectInScreen)
          case .spacer:
-@@ -2245,6 +2331,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2245,6 +2345,15 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidSelectCandidate(index: Int, generation: UInt64) {
-+        if isT9Mode && t9Engine.isComposing {
++        if isT9Mode && t9Engine.hasActiveCandidates {
 +            if let text = t9Engine.selectCandidate(at: index) {
 +                keyboardViewDidTypeUnicodeText(text)
 +            }
@@ -460,11 +491,11 @@ index 752b76b..13a5542 100644
          imeIPC?.send(.selectCandidate(index: index, generation: generation))
          if isCandidateGridExpanded {
              setCandidateGridExpanded(false)
-@@ -2252,6 +2347,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2252,6 +2361,13 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidTapPreeditRaw() {
-+        if isT9Mode && t9Engine.isComposing {
++        if isT9Mode && t9Engine.hasActiveCandidates {
 +            if let text = t9Engine.commitRawPreedit() {
 +                keyboardViewDidTypeUnicodeText(text)
 +            }
@@ -474,11 +505,11 @@ index 752b76b..13a5542 100644
          imeIPC?.send(.commitRaw)
          setCandidateGridExpanded(false)
      }
-@@ -2262,9 +2364,95 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
+@@ -2262,9 +2378,95 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
      }
  
      func topBarDidRequestMoreCandidates() {
-+        if isT9Mode && t9Engine.isComposing { return }
++        if isT9Mode && t9Engine.hasActiveCandidates { return }
          imeIPC?.send(.pageChange(delta: 1))
      }
  
