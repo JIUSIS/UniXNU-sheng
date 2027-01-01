@@ -257,6 +257,24 @@ def compile_cpp(src, dst, extra=(), *, record=False):
         run(cmd, cwd=r['directory'])
 
 
+def apply_r0_rotation_edits(text):
+    # PR #360 Phase R0：声明缩放上限为 1，让 macOS WindowServer 全程走 GPU 旋转并输出原生全帧
+    r0_edits = [
+        (
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);',
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(4);',
+        ),
+        (
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) || !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;',
+        ),
+    ]
+    for old_s, new_s in r0_edits:
+        require(text.count(old_s) == 1, f'R0 replacement anchor unique: {old_s[:60]}')
+        text = text.replace(old_s, new_s)
+    return text
+
+
 frontend = OUT / 'sheng-gop'
 paired = MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE
 if paired:
@@ -265,15 +283,28 @@ if paired:
     gop = ROOT / 'drivers/GopFramebuffer'
     display = ROOT / 'kits/sheng/display'
     stage_frontend(gop, display, frontend)
+    nld_staged = frontend / 'NativeLegacyDisplay.cpp'
+    nld_staged.write_text(apply_r0_rotation_edits(nld_staged.read_text()))
     destination = OUT / 'NativeLegacyDisplay.o'
-    compile_cpp(frontend / 'NativeLegacyDisplay.cpp', destination,
+    compile_cpp(nld_staged, destination,
                 ('-I', str(OUT), '-I', str(gop)), record=True)
     check_object(destination.read_bytes(), 'NativeLegacyDisplay')
     library = OUT / 'libNativeLegacyDisplay.a'
     library.unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', library, destination])
+    print('R0 display: paired NativeLegacyDisplay.o built with GPU-only rotation/full-frame capabilities')
 else:
     print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+    if MACOS:
+        r0_dir = OUT / 'r0'
+        r0_dir.mkdir(exist_ok=True)
+        r0_cpp = r0_dir / 'NativeLegacyDisplay.cpp'
+        r0_cpp.write_text(apply_r0_rotation_edits((ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()))
+        r0_cmd = json.loads((OUT / 'compile-command.json').read_text())
+        r0_cmd = [str(r0_cpp) if a.endswith('NativeLegacyDisplay.cpp') else a for a in r0_cmd]
+        r0_cmd += ['-I', str(ROOT / 'drivers/GopFramebuffer')]
+        run(r0_cmd, cwd=r['directory'])
+        print('R0 display: NativeLegacyDisplay.o rebuilt with GPU-only rotation/full-frame capabilities')
 
 
 def macho(data):
@@ -532,13 +563,31 @@ while i < len(hid_command):
         keyboard_command.append(value)
     i += 1
 run(keyboard_command, cwd=r['directory'])
+VKBD_DIR = OUT / 'vkbd'
+VKBD_OBJ = VKBD_DIR / 'ShengVkbdDevice.o'
+if MACOS:
+    # Route B1 kernel virtual keyboard (ShengVkbdDevice), compiled with the pinned IOHIDFamily command.
+    VKBD_DIR.mkdir(exist_ok=True)
+    vkbd_command, i = [], 0
+    vkbd_source = str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp')
+    while i < len(hid_command):
+        value = hid_command[i]
+        if value == hid_source:
+            vkbd_command.append(vkbd_source)
+        elif value in ('-o', '-MF'):
+            vkbd_command += [value, str(VKBD_OBJ if value == '-o' else VKBD_DIR / 'ShengVkbdDevice.d')]
+            i += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            vkbd_command.append(value)
+        i += 1
+    run(vkbd_command, cwd=r['directory'])
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o'):
+for hid_object in ((SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', VKBD_OBJ) if MACOS else (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o')):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -590,6 +639,11 @@ hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
+if MACOS:
+    vkbd_late = VKBD_DIR / 'ShengVkbdDevice.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengVkbdDevice.cpp',
+         VKBD_OBJ, vkbd_late])
+    input_objects.append(vkbd_late)
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
@@ -1213,7 +1267,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
-sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'kits/sheng/ShengVkbdDevice.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',

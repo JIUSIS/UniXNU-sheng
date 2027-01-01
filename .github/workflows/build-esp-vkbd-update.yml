@@ -1,0 +1,343 @@
+name: build ESP vkbd kernel update + T9 V5 ShengTabletUI
+
+# 基于当前稳定的 v1.1.2 + multiboot (unixnu 分区)，增量叠加：
+# 1. PR #360 内核硬件虚拟键盘 (ShengVkbdDevice) + 重力感应四向自动旋转 (ShengAls + R0 显示缩放)
+# 2. Issue #394 源码级修复（BootWatchdogPolicy.c 移除 WindowServer 防黑屏回归）
+# 3. 100% 复用原 Draft Release sheng-macos-multiboot-53015035254-1 的 data.dbr 与 unique-chip-id，
+#    保证现有 100GB APFS Data 分区（UUID 4EC85FEE-F251-4425-9B81-3888CF930853）与 Keychain 零清空无损兼容！
+# 4. 同步编译 T9 V5 锁屏自动弹出 + 硬件 HID 穿透版 ShengTabletUI.app。
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_release_tag:
+        description: "复用原 data.dbr 与 unique-chip-id 的 Draft Release 标签"
+        type: string
+        default: "sheng-macos-multiboot-53015035254-1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: esp-vkbd-update-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-t9-vkbd:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout overlay files
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Fetch ShengTabletUI upstream and apply T9 V5 vkbd overlay
+        run: |
+          git clone --depth 1 --branch feat/rotation-vkbd-upstream https://github.com/s89287021/UniXNU-sheng.git src-sheng-ui
+          git -C src-sheng-ui apply "$GITHUB_WORKSPACE/t9-overlay/t9.patch"
+          cp "$GITHUB_WORKSPACE/t9-overlay/OPDT9PinyinEngine.swift" src-sheng-ui/tools/tablet-ui/Keyboard/
+          cp "$GITHUB_WORKSPACE/t9-overlay/OPDT9KeyboardView.swift" src-sheng-ui/tools/tablet-ui/Keyboard/
+          mkdir -p src-sheng-ui/tools/tablet-ui/Resources
+
+      - name: Build compact Chinese T9 dictionary from rime-ice
+        run: |
+          mkdir -p /tmp/rime-dict
+          curl -fsSL https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml -o /tmp/rime-dict/8105.dict.yaml
+          curl -fsSL https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml -o /tmp/rime-dict/base.dict.yaml
+          python3 "$GITHUB_WORKSPACE/t9-overlay/build_t9_dict.py" \
+            /tmp/rime-dict \
+            src-sheng-ui/tools/tablet-ui/Resources/t9_dict.txt \
+            180000
+
+      - name: Build ShengTabletUI.app (16K page pure ad-hoc signed)
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+        run: |
+          mkdir -p out-bundle
+          python3 src-sheng-ui/scripts/build-tablet-ui.py out-bundle/sheng-tablet-ui
+          codesign -dvvv out-bundle/sheng-tablet-ui/ShengTabletUI.app 2>&1 | head -n 20
+          mkdir -p dist-t9
+          tar -czf dist-t9/sheng-tablet-ui-t9-vkbd.tar.gz -C out-bundle/sheng-tablet-ui .
+          (cd dist-t9 && shasum -a 256 sheng-tablet-ui-t9-vkbd.tar.gz > SHA256SUMS-t9)
+          ls -lh dist-t9/
+
+      - name: Upload T9 V5 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t9-vkbd-app
+          retention-days: 3
+          path: dist-t9/
+
+  build-esp-vkbd:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Resolve companion pins
+        id: refs
+        run: |
+          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          import re, shlex, sys, tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = data['companion'][key]['commit']
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          )"
+          {
+            echo "unixnu_ref=$PIN_UNIXNU"
+            echo "nativemetal_ref=$PIN_NATIVEMETAL"
+            echo "uefi_ref=$PIN_UEFI"
+            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pinned: UniXNU=$PIN_UNIXNU NativeMetal=$PIN_NATIVEMETAL uefi-sheng=$PIN_UEFI"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.refs.outputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: Apply multiboot unixnu partition patch
+        run: |
+          python3 device/scripts/patch-uefi-multiboot.py \
+            --unixnu UniXNU \
+            --uefi uefi-sheng \
+            --device device \
+            --macos-part "unixnu"
+          grep -n '"unixnu"' device/drivers/ShengUfs/RootLayout.h
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          ln -sf "$LLD_PREFIX/bin/ld.lld" "$TOOLCHAIN_DIR/ld.lld"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: Restore existing installation seed & unique-chip-id from private Draft Release
+        id: prev-seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_TAG: ${{ inputs.base_release_tag }}
+        run: |
+          mkdir -p prev-release/unpacked
+          gh release download "$BASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "data.dbr" --pattern "esp-bundle.tar.zst" --dir prev-release
+          zstd -d -c prev-release/esp-bundle.tar.zst | tar -xf - -C prev-release/unpacked
+          ls -lh prev-release/ prev-release/unpacked/esp-bundle/EFI/UniXNU/Payloads/
+
+          # 校验 data.dbr SHA-256 并从原版 kernel.macho.adt 动态解析 unique-chip-id（全程遮罩防泄露）
+          eval "$(python3 - <<'PY'
+          import hashlib, struct
+          from pathlib import Path
+
+          dbr = Path('prev-release/data.dbr')
+          dbr_sha = hashlib.sha256(dbr.read_bytes()).hexdigest()
+          expected = '30689de4cf192ac96be2eb3acda4a6e657d83a2ef6c1f32dc48ca9d51ccf7c92'
+          if dbr_sha != expected:
+              raise SystemExit(f'data.dbr SHA-256 mismatch: {dbr_sha} != {expected}')
+
+          adt = Path('prev-release/unpacked/esp-bundle/EFI/UniXNU/Payloads/kernel.macho.adt').read_bytes()
+          idx = adt.index(b'unique-chip-id\x00')
+          vlen = struct.unpack_from('<I', adt, idx + 32)[0]
+          val = struct.unpack_from('<Q', adt, idx + 36)[0] if vlen == 8 else struct.unpack_from('<I', adt, idx + 36)[0]
+          seed = f'{val:08x}'
+          print(f'echo "::add-mask::{seed}"')
+          print(f'echo "seed={seed}" >> "$GITHUB_OUTPUT"')
+          print(f'echo "data_dbr=$(pwd)/prev-release/data.dbr" >> "$GITHUB_OUTPUT"')
+          PY
+          )"
+          echo "Verified existing data.dbr (4EC85FEE-F251-4425-9B81-3888CF930853) and extracted masked unique-chip-id."
+
+      - name: Build kernel + payload (skip UEFI/bootimg/userdata-root)
+        working-directory: device
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: "native"
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.prev-seed.outputs.seed }}
+          SHENG_RAM_GB: "12"
+          UNIXNU_FIRMWARE_DEFINES: "SHENG_RAM_GB=12"
+          GITHUB_TOKEN: ${{ github.token }}
+          PREV_DATA_DBR: ${{ steps.prev-seed.outputs.data_dbr }}
+        run: |
+          if [ -f drivers/Ath12kWifi/tools/fetch-sources.py ] && [ ! -d drivers/Ath12kWifi/deps/linux ]; then
+            python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          fi
+          if [ -f scripts/extract-files.py ]; then
+            python3 scripts/extract-files.py --device "$(pwd)"
+          fi
+          python3 ../UniXNU/unixnu fetch -D "$(pwd)" --os macos-27
+          python3 ../UniXNU/unixnu ipsw -D "$(pwd)" --os macos-27 fetch
+          python3 ../UniXNU/unixnu defconfig -D "$(pwd)" --os macos-27 sheng_macos_defconfig
+          python3 ../UniXNU/unixnu build kernel payload \
+            -D "$(pwd)" \
+            --os macos-27 \
+            --gpu-backend native \
+            --data-ramdisk "$PREV_DATA_DBR" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
+
+      - name: Extract new ESP Payloads and run 5 strict safety assertions
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p esp-vkbd-bundle
+          mcopy -s -i "$WORK_DIR/payload/payload.img" ::/EFI esp-vkbd-bundle/
+          ls -lh esp-vkbd-bundle/EFI/UniXNU/Payloads/
+
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          pdir = Path('esp-vkbd-bundle/EFI/UniXNU/Payloads')
+          k = (pdir / 'kernel.macho').read_bytes()
+          new_adt = (pdir / 'kernel.macho.adt').read_bytes()
+          old_adt = Path('prev-release/unpacked/esp-bundle/EFI/UniXNU/Payloads/kernel.macho.adt').read_bytes()
+
+          # 断言 1：必须绑定现有 100GB APFS Data 卷 UUID
+          assert b'4EC85FEE-F251-4425-9B81-3888CF930853' in k, 'FAIL: missing existing Data volume UUID!'
+          print('PASS [1/5]: kernel bound to existing 100GB APFS Data UUID')
+
+          # 断言 2：必须包含 PR #360 硬件虚拟键盘与重力感应驱动符号
+          assert b'ShengVkbdDevice' in k and b'ShengOrient' in k, 'FAIL: missing ShengVkbdDevice or ShengOrient!'
+          print('PASS [2/5]: ShengVkbdDevice + ShengOrient compiled into kernel.macho')
+
+          # 断言 3：vmm-hide= 内置参数列表中不得包含 WindowServer（修复 Issue #394 v1.1.2 黑屏回归）
+          vidx = k.index(b'vmm-hide=')
+          vend = k.find(b' ', vidx)
+          vmm_list = k[vidx:vend] if vend != -1 else k[vidx:vidx+320]
+          assert b'WindowServer' not in vmm_list, f'FAIL: WindowServer still in {vmm_list!r}'
+          print('PASS [3/5]: WindowServer removed from vmm-hide (Issue #394 black screen fixed)')
+
+          # 断言 4：新 ADT 的 unique-chip-id 与旧版逐字节一致，且 partially-occluded-display == 0
+          def read_prop(buf, name):
+              idx = buf.index(name.encode() + b'\x00')
+              vlen = struct.unpack_from('<I', buf, idx + 32)[0]
+              return buf[idx + 36 : idx + 36 + vlen]
+
+          assert read_prop(new_adt, 'unique-chip-id') == read_prop(old_adt, 'unique-chip-id'), 'FAIL: unique-chip-id changed!'
+          pod = struct.unpack('<I', read_prop(new_adt, 'partially-occluded-display'))[0]
+          assert pod == 0, f'FAIL: partially-occluded-display={pod} != 0'
+          print('PASS [4/5]: ADT unique-chip-id matches existing install & partially-occluded-display=0')
+
+          # 断言 5：ShengUfs 必须包含双系统专用分区名 unixnu
+          assert b'duplicate unixnu partition' in k, 'FAIL: ShengUfs multiboot unixnu partition patch missing!'
+          print('PASS [5/5]: ShengUfs multiboot unixnu partition patch verified')
+          PY
+
+          mkdir -p dist-esp
+          tar -cf - esp-vkbd-bundle | zstd -T0 -3 -o dist-esp/esp-vkbd-bundle.tar.zst
+          cp "$WORK_DIR/payload/payload.json" dist-esp/payload.json
+          (cd dist-esp && shasum -a 256 * > SHA256SUMS-esp)
+          ls -lh dist-esp/
+
+      - name: Upload ESP vkbd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-vkbd-bundle
+          retention-days: 3
+          path: dist-esp/
+
+  publish-draft-release:
+    needs: [build-t9-vkbd, build-esp-vkbd]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create private Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh release-files/
+          tag="sheng-esp-vkbd-${GITHUB_RUN_ID}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "sheng macOS 27.3 v1.1.2 + PR #360 vkbd/auto-rotate ESP & T9 V5 (run ${GITHUB_RUN_NUMBER})" \
+            --notes "Zero-wipe ESP kernel update (ShengVkbdDevice hardware HID + ShengAls gravity auto-rotate + R0 display + Issue #394 fix, bound to existing Data UUID) + T9 V5 ShengTabletUI." \
+            release-files/*

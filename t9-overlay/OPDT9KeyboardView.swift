@@ -224,6 +224,9 @@ final class OPDT9KeyboardView: NSView {
         rebuildLayout()
     }
 
+    /// 供外层判断当前是否正停留在九宫格大数字页（安全输入框不打断用户输数字）
+    var isNumbersLayer: Bool { currentLayer == .numbers }
+
     func resetToPinyinLayer() {
         if currentLayer != .pinyin {
             currentLayer = .pinyin
