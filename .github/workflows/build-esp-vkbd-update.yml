@@ -257,6 +257,7 @@ jobs:
             -D "$(pwd)" \
             --os macos-27 \
             --gpu-backend native \
+            --uefi "$(pwd)/../uefi-sheng" \
             --data-ramdisk "$PREV_DATA_DBR" \
             --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID"
 
